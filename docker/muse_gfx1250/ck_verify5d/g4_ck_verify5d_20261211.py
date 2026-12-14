@@ -18,7 +18,7 @@ large score at a mask edge (window: the first key the oldest query sees and the 
 after the oldest query), so a mask off by one key moves O by about MARK. Negative controls (--negative) first run
 the same data unmutated, which must pass.
 
-Run in ua_gfx1250_arliu with PYTHONPATH = the sglang clone's python/ and this directory, HOME writable:
+Run with PYTHONPATH = sglang's python/ and this directory (README.md step 3):
   python3 g4_ck_verify5d_20261211.py [--set quick|full] [--seed N]
 Exit code 0 = every case passed.
 """

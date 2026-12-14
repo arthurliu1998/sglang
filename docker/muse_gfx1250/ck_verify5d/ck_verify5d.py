@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """CK Tile gfx1250 split-KV decode as an sglang JIT op, for TARGET_VERIFY: d64, fp8 e4m3 K / V in the
 vectorized_5d pool (page 64), bf16 Q quantized per row by the kernel (dynq), bf16 O; Q / O (bs * sq, hq, 64).
-See NOTES_20261211.md.
+See README.md.
 
 Paths, overridable through the environment (defaults: ck/ and ck_gen_20261211/ next to this file):
   CK_VERIFY5D_CK_ROOT           projects/composablekernel of the CK tree

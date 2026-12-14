@@ -5,11 +5,12 @@
 # generate.py output as the CK build's (F_idx is always 0); only the api is smaller.
 #
 #   gen_ck_verify5d_20261211.sh [output dir]   (default: ck_gen_20261211 next to this script)
-#   CK_VERIFY5D_CK_ROOT: projects/composablekernel of the CK tree (default: the v7 wide tree of e15-17)
+#   CK_VERIFY5D_CK_ROOT (required): projects/composablekernel of rocm-libraries develop a5d9c79efe93 with
+#   ck_v7_on_a5d9c79efe93.patch applied
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-ck_root=${CK_VERIFY5D_CK_ROOT:-$here/../../../ck_e17_e20_v7dev_wide_e15-17_20261211/projects/composablekernel}
+ck_root=${CK_VERIFY5D_CK_ROOT:?set CK_VERIFY5D_CK_ROOT to projects/composablekernel of the CK tree}
 out=${1:-$here/ck_gen_20261211}
 
 combine='fmha_fwd_splitkv_combine_d64_fp8bf16_batch_b32_unused_ps_*lse_nsquant'
