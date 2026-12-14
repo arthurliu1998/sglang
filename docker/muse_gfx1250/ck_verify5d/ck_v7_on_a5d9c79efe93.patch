@@ -1,0 +1,2014 @@
+diff --git a/projects/composablekernel/example/ck_tile/01_fmha/codegen/ops/fmha_fwd_splitkv.py b/projects/composablekernel/example/ck_tile/01_fmha/codegen/ops/fmha_fwd_splitkv.py
+index cf17574ef2e4..4825ad1f8867 100644
+--- a/projects/composablekernel/example/ck_tile/01_fmha/codegen/ops/fmha_fwd_splitkv.py
++++ b/projects/composablekernel/example/ck_tile/01_fmha/codegen/ops/fmha_fwd_splitkv.py
+@@ -97,7 +97,7 @@ using fmha_variant_{F_idx} = ck_tile::ComposedAttention<{F_logits} * ck_tile::LO
+ using fmha_mask_{F_idx} = {F_mask};
+ 
+ namespace {{
+-template <bool kHasUnevenSplits, bool kMergeNumHeadGroupsSeqLenQ = false>
++template <bool kHasUnevenSplits, bool kMergeNumHeadGroupsSeqLenQ = false{F_merge_q_param}>
+ struct instance {{
+ using fmha_block_tile = ck_tile::sequence<{F_bm0}, {F_bn0}, {F_bk0}, {F_bn1}, {F_bk1}, {F_bk0max}>;
+ 
+@@ -122,7 +122,7 @@ using fmha_trait = ck_tile::TileFmhaFwdSplitKVTraits<{F_spad},
+                                                      kMergeNumHeadGroupsSeqLenQ,
+                                                      {F_occupancy},
+                                                      {F_sink},
+-                                                     {F_page_shorter_than_tile}{F_qscale}{F_kvlayout}>;
++                                                     {F_page_shorter_than_tile}{F_qscale}{F_kvlayout}{F_merge_q_arg}>;
+ 
+ using fmha_pipeline_problem = ck_tile::BlockFmhaFwdSplitKVPipelineProblem<
+     typename FmhaFwdTypeConfig<fmha_dtype_{F_idx}>::QDataType,
+@@ -154,24 +154,30 @@ using fmha_epilogue =
+ using fmha_kernel =
+     ck_tile::FmhaFwdSplitKVKernel<fmha_pipeline, fmha_epilogue{F_final_o}>;
+ 
+-// Splits run() puts into one workgroup cluster (decode: one query token); the kernel then
+-// writes the output itself. num_splits: one cluster a tile. A divisor of num_splits: several
+-// clusters a tile, which takes a.split_counters_ptr. 0: no cluster, the combine kernel takes
+-// every split.
++// Splits run() puts into one workgroup cluster (merged-head decode: one query token, or up to a
++// tile of them merged too); the kernel then writes the output itself. num_splits: one cluster a
++// tile. A divisor of num_splits: several clusters a tile, which takes a.split_counters_ptr. 0: no
++// cluster, the combine kernel takes every split.
+ static int cluster_splits(const fmha_fwd_splitkv_args& a)
+ {{
+ #if CK_TILE_ENABLE_CLUSTER_LAUNCH
+     using k_ = fmha_kernel;
+     // split_counters_ptr is sized with kMaxClusterWorkgroups and indexed with kMaxClusterSplits
+     static_assert(k_::kMaxClusterSplits == ck_tile::kMaxClusterWorkgroups);
+-    // the entries that combine take one query token and no sink
+-    if(!k_::kClusterCombine || a.max_seqlen_q != 1 || a.o_ptr == nullptr || a.sink_ptr != nullptr)
++    // the entries that combine take one query token, or up to a tile of them merged with the q
++    // heads (kMergeSeqLenQ), and no sink
++    if(!k_::kClusterCombine || (a.max_seqlen_q != 1 && !k_::kMergeSeqLenQ) || a.o_ptr == nullptr ||
++       a.sink_ptr != nullptr)
+         return 0;
+-    // the combine addresses the partials of a head group with 32-bit byte offsets
++    // the combine addresses the partials of a head group with 32-bit byte offsets: rows of its
++    // q heads, and with merged queries of their tokens (stride_o_acc, and one LSE, apart)
+     const int64_t num_rows   = a.nhead_q / a.nhead_k;
++    const int64_t num_tokens = k_::kMergeSeqLenQ ? a.seqlen_q : 0;
+     constexpr int64_t kLimit = int64_t{{1}} << 29; // elements of 4 bytes
+-    if(a.num_splits * int64_t{{a.split_stride_o_acc}} + num_rows * a.nhead_stride_o_acc >= kLimit ||
+-       a.num_splits * int64_t{{a.split_stride_lse_acc}} + num_rows * a.nhead_stride_lse_acc >= kLimit)
++    if(a.num_splits * int64_t{{a.split_stride_o_acc}} + num_rows * a.nhead_stride_o_acc +
++           num_tokens * a.stride_o_acc >= kLimit ||
++       a.num_splits * int64_t{{a.split_stride_lse_acc}} + num_rows * a.nhead_stride_lse_acc +
++           num_tokens >= kLimit)
+         return 0;
+     const int max_cluster = std::min<int>(ck_tile::get_max_cluster_size(), k_::kMaxClusterSplits);
+     if(a.num_splits <= max_cluster)
+@@ -217,8 +223,7 @@ static void run(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a)
+                 kargs.combine.counters_ptr  = static_cast<int32_t*>(a.split_counters_ptr);
+                 kargs.combine.counter_heads = grids.y;
+             }}
+-            // the leading words preload into SGPRs (see FmhaFwdSplitKVKernel::PreloadKargs)
+-            std::apply([&](auto... words) {{
++            const auto launch = [&](auto... words) {{
+                 const ck_tile::stream_config stream{{s.stream_id_}};
+                 if(several_clusters)
+                     ck_tile::make_cluster_kernel<kBlockPerCu, attr_>(
+@@ -228,7 +233,15 @@ static void run(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a)
+                         k_{{}}, dim3(cluster, 1, 1), grids, blocks, 0, words..., kargs)(stream);
+                 else
+                     ck_tile::make_kernel<kBlockPerCu, attr_>(k_{{}}, grids, blocks, 0, words..., kargs)(stream);
+-            }}, k_::MakePreloadWords(kargs));
++            }};
++            // merged query tokens: launched without the preloaded words, which take seqlen_q == 1
++            if constexpr(k_::kMergeSeqLenQ) {{
++                kargs.combine.stride_o = a.stride_o;
++                launch();
++            }} else {{
++                // the leading words preload into SGPRs (see FmhaFwdSplitKVKernel::PreloadKargs)
++                std::apply(launch, k_::MakePreloadWords(kargs));
++            }}
+             return;
+         }}
+     }}
+@@ -255,7 +268,7 @@ void run_instance(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a) {{
+         // The instances that combine in the kernel also take one q head a kv head as a head
+         // group (of one row).
+         using merged_ = instance<kHasUnevenSplits, /*kMergeNumHeadGroupsSeqLenQ=*/true>;
+-        if (a.max_seqlen_q == 1 && (a.nhead_k < a.nhead_q ||
++        {F_merge_q_branch}if (a.max_seqlen_q == 1 && (a.nhead_k < a.nhead_q ||
+                                     (a.nhead_k == a.nhead_q && merged_::fmha_kernel::kClusterCombine))) {{
+             merged_::run(s, a);
+         }} else {{
+@@ -277,7 +290,7 @@ int instance_cluster_splits(const fmha_fwd_splitkv_args& a) {{
+                   && (std::is_same_v<{F_mask}, ck_tile::SimplifiedGenericAttentionMask<false>>
+                       || std::is_same_v<{F_mask}, FmhaMasks::NoMask> || {F_merge_masked})) {{
+         using merged_ = instance</*kHasUnevenSplits=*/true, /*kMergeNumHeadGroupsSeqLenQ=*/kMerged>;
+-        if (a.max_seqlen_q == 1 && (a.nhead_k < a.nhead_q ||
++        {F_merge_q_cluster_branch}if (a.max_seqlen_q == 1 && (a.nhead_k < a.nhead_q ||
+                                     (a.nhead_k == a.nhead_q && merged_::fmha_kernel::kClusterCombine)))
+             return merged_::cluster_splits(a);
+     }}
+@@ -456,10 +469,11 @@ float fmha_fwd_splitkv_(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a
+ float fmha_fwd_splitkv(fmha_fwd_splitkv_traits t, fmha_fwd_splitkv_args a, const ck_tile::stream_config& s) {{
+     float r = -1;
+ 
+-    // the vectorized pages (sglang's 5D shuffle): the fp8bf16 d128 batch-mode instances only, one 64-token page per tile,
+-    // lengths from seqlen_k_ptr, and one page / head offset for K and V
++    // the vectorized pages (sglang's 5D shuffle): the fp8bf16 d64 / d128 batch-mode instances only, one 64-token page per
++    // tile, lengths from seqlen_k_ptr, and one page / head offset for K and V
+     if(t.kv_memory_layout != ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::LINEAR_LAYOUT &&
+-       !(t.data_type == "fp8bf16" && t.hdim_q == 128 && t.hdim_v == 128 && !t.is_group_mode &&
++       !(t.data_type == "fp8bf16" && (t.hdim_q == 64 || t.hdim_q == 128) && t.hdim_v == t.hdim_q &&
++         !t.is_group_mode &&
+          !t.has_sink &&
+          (t.qscale_type == quant_scale_enum::pertensor ||
+           t.qscale_type == quant_scale_enum::dynamic_q) &&
+@@ -905,6 +919,11 @@ class FmhaFwdSplitKVKernel:
+     @property
+     def template(self) -> str:
+         assert self.F_pipeline.F_lse == "t"
++        # the decode pipeline also merges the rows of up to a tile of query tokens (the
++        # trailing kMergeSeqLenQ of its traits)
++        merge_q = self.F_pipeline.tag == "qr_tdm_decode_pagedkv"
++        # run_instance and instance_cluster_splits must take the same instance
++        merge_q_cond = f"1 < a.max_seqlen_q && a.max_seqlen_q <= {self.F_tile.F_bm0} && a.nhead_k < a.nhead_q"
+         return FMHA_FWD_KERNEL_HEADER + FMHA_FWD_SPLITKV_KERNEL_BODY.format(
+             F_idx=self.F_idx,
+             F_arch=self.F_arch,
+@@ -972,6 +991,24 @@ class FmhaFwdSplitKVKernel:
+                 and self.F_pipeline.F_sink == "f"
+             ],
+             F_merge_sink=BOOL_MAP[self.F_pipeline.tag in TDM_PIPELINES_TAG],
++            F_merge_q_param=", bool kMergeSeqLenQ = false" if merge_q else "",
++            F_merge_q_arg=", kMergeSeqLenQ" if merge_q else "",
++            F_merge_q_branch=(
++                f"if ({merge_q_cond}) {{\n"
++                "            instance<kHasUnevenSplits, /*kMergeNumHeadGroupsSeqLenQ=*/true, /*kMergeSeqLenQ=*/true>::run(s, a);\n"
++                "        } else "
++            )
++            if merge_q
++            else "",
++            F_merge_q_cluster_branch=(
++                "if constexpr (kMerged) {\n"
++                f"            if ({merge_q_cond})\n"
++                "                return instance</*kHasUnevenSplits=*/true, kMerged, /*kMergeSeqLenQ=*/true>::cluster_splits(a);\n"
++                "        }\n"
++                "        "
++            )
++            if merge_q
++            else "",
+         )
+ 
+     @property
+@@ -1229,7 +1266,7 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
+                 pipelines.append(Pipeline("qr", "row", "t", "t", "f", "f", logits, bias, "t", squant, "f", "f", mask))  # fmt: skip
+         elif dtype == "fp8bf16":
+             # per-tensor q/k/v descales; squant is the combine's fp8 output quantization
+-            if hdim == 128:
++            if hdim in (64, 128):
+                 # the padded seqlen_k entry alone: it serves every length as fast as an unpadded one
+                 for mask in get_mask_map(mask_impl).keys():
+                     pipelines.append(Pipeline("qr_tdm_pingpong", "row", "t", "t", "f", "f", "f", "no", "t", "f", "f", "f", mask, "pertensor"))  # fmt: skip
+@@ -1259,7 +1296,7 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
+     @staticmethod
+     def get_combine_hdim_tile_size_dict(dtype: str) -> Optional[dict]:
+         if dtype == "fp8bf16":
+-            return {"128": FmhaFwdSplitKVCombineTileSize(32, -1)}
++            return {"64": FmhaFwdSplitKVCombineTileSize(32, -1), "128": FmhaFwdSplitKVCombineTileSize(32, -1)}
+         return KernelComponentFactoryBase.get_combine_hdim_tile_size_dict(dtype)
+ 
+     @staticmethod
+@@ -1282,10 +1319,12 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
+                 "128": FmhaFwdTileSize( 64,  64,  64, 128,  64,  128,  4, 1, 1,  4, 1, 1,  16, 16, 64,  16, 16, 64,  -1),
+             }  # fmt: skip
+         elif dtype in ["fp8bf16"]:
+-            # Linear K/V: 128 keys per tile, which halves the barriers of the cooperative loop
+-            # against 64. Vectorized pages: a 64-key page per tile.
++            # Linear K/V at d128: 128 keys per tile, which halves the barriers of the cooperative
++            # loop against 64. d64 and vectorized pages: 64 keys (a page) per tile.
+             return {
+                 #                      bm0, bn0, bk0, bn1, bk1,
++                "64" : [FmhaFwdTileSize(16,  64,  64,  64,  64,   64,  1, 4, 1,  1, 4, 1,  16, 16,  64,  16, 16,  64,  -1, CppConstraint(), "qr_tdm_pingpong"),
++                        FmhaFwdTileSize(16,  64,  64,  64,  64,   64,  1, 4, 1,  1, 4, 1,  16, 16,  64,  16, 16,  64,  -1, CppConstraint(), "qr_tdm_decode_pagedkv")],
+                 "128": [FmhaFwdTileSize(16, 128, 128, 128, 128,  128,  1, 4, 1,  1, 4, 1,  16, 16, 128,  16, 16, 128,  -1, CppConstraint(), "qr_tdm_pingpong"),
+                         FmhaFwdTileSize(16,  64, 128, 128,  64,  128,  1, 4, 1,  1, 4, 1,  16, 16, 128,  16, 16,  64,  -1, CppConstraint(), "qr_tdm_decode_pagedkv")],
+             }  # fmt: skip
+diff --git a/projects/composablekernel/example/ck_tile/01_fmha/example_fmha_fwd.cpp b/projects/composablekernel/example/ck_tile/01_fmha/example_fmha_fwd.cpp
+index a194d029110f..f07441069b32 100644
+--- a/projects/composablekernel/example/ck_tile/01_fmha/example_fmha_fwd.cpp
++++ b/projects/composablekernel/example/ck_tile/01_fmha/example_fmha_fwd.cpp
+@@ -177,7 +177,11 @@ auto create_args(int argc, char* argv[])
+         .insert("dynq_diff",
+                 "0",
+                 "qscale=dynq, v=1: rerun per-tensor on the host-quantized Q, O and LSE must be "
+-                "bitwise equal (q_fill=spike)");
++                "bitwise equal (q_fill=spike)")
++        .insert("v_basis",
++                "",
++                "vectorized K/V: t,d, V is 1 at key t, dimension d and 0 at the other keys; v=1 "
++                "prints O at d");
+ 
+     bool result = arg_parser.parse(argc, argv);
+     return std::make_tuple(result, arg_parser);
+@@ -242,6 +246,7 @@ auto run(const ck_tile::ArgParser& arg_parser)
+     dynq.zero_heads = arg_parser.get_int_vec("q_zero_heads");
+     dynq.k_descale  = arg_parser.get_float("k_descale");
+     dynq.diff_pt    = arg_parser.get_bool("dynq_diff");
++    dynq.v_basis    = arg_parser.get_int_vec("v_basis");
+ 
+     ck_tile::stream_config stream_config{nullptr,
+                                          true,
+diff --git a/projects/composablekernel/example/ck_tile/01_fmha/fmha_fwd_runner.hpp b/projects/composablekernel/example/ck_tile/01_fmha/fmha_fwd_runner.hpp
+index 0092017678a4..8a491fd894ba 100644
+--- a/projects/composablekernel/example/ck_tile/01_fmha/fmha_fwd_runner.hpp
++++ b/projects/composablekernel/example/ck_tile/01_fmha/fmha_fwd_runner.hpp
+@@ -337,6 +337,10 @@ struct fmha_fwd_dynq_options
+     // v=1: rerun the per-tensor kernel on the host-quantized Q, O / LSE bitwise equal; needs one
+     // Q scale on every row (q_fill=spike)
+     bool diff_pt = false;
++    // vectorized K/V: {t, d}, V is 1 at key t, dimension d of every sequence and kv head and 0 at
++    // the other keys of the sequences; v=1 prints basis:, O at d (min / max over heads and rows)
++    // and the largest |O| elsewhere, for each sequence
++    std::vector<ck_tile::index_t> v_basis{};
+ };
+ 
+ // The host image of the kernel's per-row Q quantization: scale = amax * (1 / 448) and
+@@ -515,6 +519,40 @@ inline void dynq_fill_q_row(const std::string& fill,
+     }
+ }
+ 
++// The LSE of scores s_j, each off by at most b_j, lies between the log-sum-exp of s_j - b_j and
++// that of s_j + b_j, each kept as a running max m and sum of e^(t - m).
++struct lse_error_bounds
++{
++    double lo_m = -std::numeric_limits<double>::infinity(), lo_sum = 0;
++    double hi_m = lo_m, hi_sum = 0;
++
++    void add(double s, double b)
++    {
++        add_log(lo_m, lo_sum, s - b);
++        add_log(hi_m, hi_sum, s + b);
++    }
++    double lo() const { return lo_m + std::log(lo_sum); }
++    double hi() const { return hi_m + std::log(hi_sum); }
++    // o the computed LSE, r the reference's
++    bool contains(double o, double r) const
++    {
++        const double tol = 1e-4 + 1e-4 * std::abs(r);
++        return std::isinf(r) ? o == r : lo() - tol <= o && o <= hi() + tol;
++    }
++
++    private:
++    static void add_log(double& m, double& sum, double t)
++    {
++        if(t <= m)
++            sum += std::exp(t - m);
++        else
++        {
++            sum = sum * std::exp(m - t) + 1;
++            m   = t;
++        }
++    }
++};
++
+ template <typename DataTypeConfig>
+ fwd_result fmha_fwd_run(mode_enum mode,
+                         ck_tile::index_t batch,
+@@ -935,13 +973,14 @@ fwd_result fmha_fwd_run(mode_enum mode,
+         std::cerr << "row-major MXFP8 V has instances only on gfx1250" << std::endl;
+         return fwd_result::no_instance;
+     }
+-    // dynamic Q: the fp8bf16 d128 batch-mode split-kv instances, without sink; the gpu
++    // dynamic Q: the fp8bf16 d64 / d128 batch-mode split-kv instances, without sink; the gpu
+     // reference (-v=2) would read the bf16 Q as fp8
+     if(dynamic_q &&
+-       (data_type != "fp8bf16" || hdim_q != 128 || hdim_v != 128 || mode != mode_enum::batch ||
+-        mask.sink > 0 || init_sink_value != 0 || do_validation == 2))
++       (data_type != "fp8bf16" || (hdim_q != 64 && hdim_q != 128) || hdim_v != hdim_q ||
++        mode != mode_enum::batch || mask.sink > 0 || init_sink_value != 0 || do_validation == 2))
+     {
+-        std::cerr << "qscale=dynq needs prec=fp8bf16, d=d_v=128, batch mode, no sink and -v=0|1"
++        std::cerr << "qscale=dynq needs prec=fp8bf16, d=d_v=64 or 128, batch mode, no sink and "
++                     "-v=0|1"
+                   << std::endl;
+         return fwd_result::invalid_args;
+     }
+@@ -963,6 +1002,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
+         std::cerr << "q_zero_heads must be in [0, h)" << std::endl;
+         return fwd_result::invalid_args;
+     }
++    if(!dynq.v_basis.empty() && (dynq.v_basis.size() != 2 || !kv_vectorized ||
++                                 dynq.v_basis[1] < 0 || hdim_v <= dynq.v_basis[1]))
++    {
++        std::cerr << "v_basis takes t,d with 0 <= d < hdim_v, on vectorized K/V" << std::endl;
++        return fwd_result::invalid_args;
++    }
+     if(dynq.k_descale < 0.f ||
+        (0.f < dynq.k_descale && qscale.type != quant_scale_enum::pertensor && !dynamic_q))
+     {
+@@ -1144,7 +1189,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
+         // one query token of q heads that merge into a head group, of one head too
+         const bool merged_decode =
+             bias.type == bias_enum::no_bias && merges_heads && max_seqlen_q == 1;
+-        if(merged_decode && nhead_k < nhead)
++        // the vectorized (decode) instances merge up to a tile of 16 query tokens of a head group
++        const bool merged_queries =
++            bias.type == bias_enum::no_bias && merges_heads && nhead_k < nhead && tdm &&
++            kv_vectorized && data_type == "fp8bf16" && (hdim_q == 64 || hdim_q == 128) &&
++            1 < max_seqlen_q && max_seqlen_q <= 16;
++        if((merged_decode || merged_queries) && nhead_k < nhead)
+         {
+             nhead_merged        = nhead_k;
+             max_seqlen_q_merged = max_seqlen_q * (nhead / nhead_k);
+@@ -1178,7 +1228,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
+                                                       hdim_v,
+                                                       p_drop,
+                                                       num_splits);
+-        // The fp8bf16 d128 decode instances combine up to a cluster of splits themselves
++        // The fp8bf16 d64 / d128 decode instances combine up to a cluster of splits themselves
+         // (FmhaFwdSplitKVKernel::kClusterCombine), so they take a cluster of splits at most, or
+         // several whole clusters on very long ranges. With S the splits of a 256-workgroup grid
+         // (a power of two), the paged instances take:
+@@ -1196,13 +1246,17 @@ fwd_result fmha_fwd_run(mode_enum mode,
+         // two tiles or more a split on a grid of at most 512 workgroups, up to a cluster of
+         // splits, and on longer ranges keep the split count above and the combine kernel.
+         const int max_cluster = ck_tile::get_max_cluster_size();
+-        if(tdm && data_type == "fp8bf16" && hdim_q == 128 && hdim_v == 128 &&
++        if(tdm && data_type == "fp8bf16" && (hdim_q == 64 || hdim_q == 128) && hdim_v == hdim_q &&
+            mode == mode_enum::batch && (qscale.type == quant_scale_enum::pertensor || dynamic_q) &&
+-           merged_decode && p_drop == 0.0f && 1 < max_cluster)
++           (merged_decode || merged_queries) && p_drop == 0.0f && 1 < max_cluster)
+         {
++            // A d64 tile is about half the work of a d128 one: the paged d64 instances of one
++            // query token take grids of twice the workgroups.
++            const int workgroup_scale = hdim_q == 64 && kv_vectorized && merged_decode ? 2 : 1;
++
+             constexpr int kN0                = 64;
+-            constexpr int kMaxWorkgroup      = 512;
+-            constexpr int kLongWorkgroup     = 256;
++            const int max_workgroup          = 512 * workgroup_scale;
++            const int long_workgroup         = 256 * workgroup_scale;
+             constexpr int kLongTiles         = 8;  // a split
+             constexpr int kWideTilesEnd      = 72; // a split on the 512-workgroup grid
+             constexpr int kWideFromLongTiles = 28; // a split on the 256-workgroup grid
+@@ -1217,10 +1271,10 @@ fwd_result fmha_fwd_run(mode_enum mode,
+                     n *= 2;
+                 return n;
+             };
+-            const int long_splits = power_of_two(std::min(max_cluster, kLongWorkgroup / num_heads));
+-            const int wide_splits = power_of_two(std::min(max_cluster, kMaxWorkgroup / num_heads));
++            const int long_splits = power_of_two(std::min(max_cluster, long_workgroup / num_heads));
++            const int wide_splits = power_of_two(std::min(max_cluster, max_workgroup / num_heads));
+             const int short_splits =
+-                power_of_two(std::min({max_cluster, num_kv_tiles / 2, kMaxWorkgroup / num_heads}));
++                power_of_two(std::min({max_cluster, num_kv_tiles / 2, max_workgroup / num_heads}));
+             const auto power_of_two_ceil = [](int n) {
+                 int p = 1;
+                 while(p < n)
+@@ -1231,12 +1285,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
+             const int per_tile_splits =
+                 kPerTileTiles <= num_kv_tiles
+                     ? std::min(power_of_two(
+-                                   std::min(max_cluster, std::max(1, kLongWorkgroup / num_heads))),
++                                   std::min(max_cluster, std::max(1, long_workgroup / num_heads))),
+                                power_of_two_ceil(num_kv_tiles))
+                     : 1;
+             const int clusters =
+                 power_of_two(std::min({kMaxClusters,
+-                                       kLongWorkgroup / (num_heads * max_cluster),
++                                       long_workgroup / (num_heads * max_cluster),
+                                        num_kv_tiles / (kLongTiles * max_cluster)}));
+             if(kv_vectorized && 1 < clusters && kGroupedTiles <= num_kv_tiles)
+                 num_splits = clusters * max_cluster;
+@@ -1246,9 +1300,19 @@ fwd_result fmha_fwd_run(mode_enum mode,
+             else if(kv_vectorized)
+                 num_splits = num_kv_tiles <= long_splits       ? per_tile_splits
+                              : num_kv_tiles <= 2 * long_splits ? std::max(1, long_splits / 2)
+-                                                               : long_splits;
++                             : merged_queries && kWideTilesEnd * wide_splits < num_kv_tiles
++                                 ? wide_splits
++                                 : long_splits;
+             else if(num_splits <= max_cluster)
+                 num_splits = std::max(num_splits, short_splits);
++            // Several query tokens a head: long ranges take the 512-workgroup grid too, and two
++            // splits of 28 tiles or more, which combine slowly, become one split while it fills
++            // the 256-workgroup grid with 72 tiles at most, four splits otherwise if a cluster
++            // holds them.
++            if(merged_queries && num_splits == 2 && kWideFromLongTiles <= num_kv_tiles)
++                num_splits = long_workgroup <= num_heads && num_kv_tiles <= kWideTilesEnd ? 1
++                             : 4 <= max_cluster                                           ? 4
++                                                                                          : 2;
+         }
+     }
+     if(128 < num_splits)
+@@ -1743,6 +1807,18 @@ fwd_result fmha_fwd_run(mode_enum mode,
+                         paged_at(v_host, page, h, s, d) = tail_value(v_nan);
+                 }
+         }
++
++        if(!dynq.v_basis.empty())
++            for(ck_tile::index_t wb = 0; wb < batch; ++wb)
++                for(ck_tile::index_t t = 0; t < seqlen_ks[wb]; ++t)
++                {
++                    const int32_t page = block_table_host(wb, t / page_block_size);
++                    for(ck_tile::index_t h = 0; h < nhead_k; ++h)
++                        for(ck_tile::index_t d = 0; d < hdim_v; ++d)
++                            paged_at(v_host, page, h, t % page_block_size, d) =
++                                ck_tile::type_convert<VDataType>(
++                                    t == dynq.v_basis[0] && d == dynq.v_basis[1] ? 1.f : 0.f);
++                }
+     }
+     if(init_sink_value != 0)
+     {
+@@ -2813,16 +2889,28 @@ fwd_result fmha_fwd_run(mode_enum mode,
+             for(int i = 0; i < 3; ++i)
+                 HIP_CHECK_ERROR(hipGraphLaunch(graph_exec, graph_stream));
+             HIP_CHECK_ERROR(hipStreamSynchronize(graph_stream));
++            // the replays timed end to end, on the host and by events on their stream; both
++            // include any time the device waits for a late replay launch
++            hipEvent_t start, stop;
++            HIP_CHECK_ERROR(hipEventCreate(&start));
++            HIP_CHECK_ERROR(hipEventCreate(&stop));
+             const auto t0 = std::chrono::steady_clock::now();
++            HIP_CHECK_ERROR(hipEventRecord(start, graph_stream));
+             for(int i = 0; i < replays; ++i)
+                 HIP_CHECK_ERROR(hipGraphLaunch(graph_exec, graph_stream));
++            HIP_CHECK_ERROR(hipEventRecord(stop, graph_stream));
+             HIP_CHECK_ERROR(hipStreamSynchronize(graph_stream));
++            const double calls = static_cast<double>(replays) * splitkv.graph_calls;
+             const double us =
+                 std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0)
+                     .count() /
+-                (static_cast<double>(replays) * splitkv.graph_calls);
++                calls;
++            float event_ms = 0;
++            HIP_CHECK_ERROR(hipEventElapsedTime(&event_ms, start, stop));
++            HIP_CHECK_ERROR(hipEventDestroy(start));
++            HIP_CHECK_ERROR(hipEventDestroy(stop));
+             std::cout << std::fixed << ", graph:" << std::setprecision(2) << us << " us"
+-                      << std::flush;
++                      << ", graph_event:" << 1000.0 * event_ms / calls << " us" << std::flush;
+         }
+     }
+ 
+@@ -3073,6 +3161,23 @@ fwd_result fmha_fwd_run(mode_enum mode,
+         }
+         // dynamic Q: O against the unquantized bf16 Q, recorded only
+         double dynq_bf16q_err = 0;
++        std::ostringstream basis_out;
++        // fp8bf16: ||O - ref|| / ||ref|| over all sequences, and the largest |O - ref|, against
++        // the unquantized bf16 Q with dynamic Q and against o_host_ref otherwise; recorded only
++        [[maybe_unused]] double rel_rms_num = 0, rel_rms_den = 0, max_abs_err = 0;
++        // dynamic Q: o_host_ref against o_bf16q, the loss of quantizing Q that no kernel avoids
++        [[maybe_unused]] double rel_rms_ideal_num = 0;
++        [[maybe_unused]] const auto add_rel_rms = [&](const auto& out, const auto& ref) {
++            out.ForEach([&](auto& self, auto i) {
++                const double r = ck_tile::type_convert<float>(ref(i));
++                const double e = ck_tile::type_convert<float>(self(i)) - r;
++                rel_rms_num += e * e;
++                rel_rms_den += r * r;
++                // negated so that a NaN is kept
++                if(!(std::abs(e) <= max_abs_err))
++                    max_abs_err = std::abs(e);
++            });
++        };
+ 
+         auto p_compute_element_func = ck_tile::identity{};
+ 
+@@ -3593,12 +3698,58 @@ fwd_result fmha_fwd_run(mode_enum mode,
+ 
+                 // Use smaller rtol/atol as LSE is computed and stored in fp32, so there is no
+                 // precision loss due to conversion
+-                bool cur_pass = ck_tile::check_err(lse_host_result,
+-                                                   lse_host_ref,
+-                                                   "LSE Error: Incorrect results!",
+-                                                   1e-4,
+-                                                   1e-4,
+-                                                   /* allow_infinity_ref = */ true);
++                bool cur_pass;
++                if(std::is_same_v<DataTypeConfig, FmhaFwdFp8Bf16> &&
++                   (qscale.type == quant_scale_enum::pertensor || dynamic_q) &&
++                   ck_tile::is_gfx125_supported())
++                {
++                    // The gfx1250 fp8 WMMA floors each product of a 16-product group to a
++                    // multiple of 2^-13 of the power of 2 of the group's largest, so score j
++                    // can be off by up to b_j = scale * hdim / 16 * 15 * 2^-13 * 2^e_j, e_j the
++                    // exponent of max_d |q_d k_d|; a sink logit is exact.
++                    const double eps = (hdim_q + 15) / 16 * 15.0 / 8192;
++                    cur_pass         = true;
++                    int err_count    = 0;
++                    lse_host_ref.ForEach([&](auto&, auto idx) {
++                        const auto i_h = idx[0], i_q = idx[1];
++                        const double scale =
++                            scale_s_host *
++                            (dynamic_q ? q_scale_host(b_idx, i_h, i_q + query_offset) : 1.f);
++                        lse_error_bounds bounds;
++                        if(init_sink_value != 0)
++                            bounds.add(sink_host(i_h), 0);
++                        for(ck_tile::index_t i_k = 0; i_k < real_seqlen_k; ++i_k)
++                        {
++                            const double s = masked_s_host_ref(i_h, i_q, i_k);
++                            if(std::isinf(s))
++                                continue;
++                            double a = 0;
++                            for(ck_tile::index_t i_d = 0; i_d < hdim_q; ++i_d)
++                                a = std::max<double>(a,
++                                             std::abs(ck_tile::type_convert<float>(
++                                                 q_host_ref(i_h, i_q, i_d)) *
++                                                      ck_tile::type_convert<float>(
++                                                          k_host_ref(i_h, i_k, i_d))));
++                            a = 0 < a ? std::exp2(std::floor(std::log2(a))) : 0;
++                            bounds.add(s, eps * scale * a);
++                        }
++                        const double o = lse_host_result(idx), r = lse_host_ref(idx);
++                        const bool ok  = bounds.contains(o, r);
++                        if(!ok && err_count++ < 16)
++                            std::cerr << "LSE Error: Incorrect results! out[" << i_h << ","
++                                      << i_q << "] != ref: " << std::setprecision(7) << o
++                                      << " != " << r << " (fp8 WMMA bounds " << bounds.lo()
++                                      << ", " << bounds.hi() << ")" << std::endl;
++                        cur_pass = cur_pass && ok;
++                    });
++                }
++                else
++                    cur_pass = ck_tile::check_err(lse_host_result,
++                                                  lse_host_ref,
++                                                  "LSE Error: Incorrect results!",
++                                                  1e-4,
++                                                  1e-4,
++                                                  /* allow_infinity_ref = */ true);
+ 
+                 pass &= cur_pass;
+                 if(!cur_pass)
+@@ -3901,6 +4052,22 @@ fwd_result fmha_fwd_run(mode_enum mode,
+             else if(o_perm) o_host_result.ForEach([&](auto& self, auto idx) { self(idx) = o_host(b_idx, idx[0], idx[1] + query_offset, idx[2]); });
+             else       o_host_result.ForEach([&](auto& self, auto idx) { self(idx) = o_host(b_idx, idx[1] + query_offset, idx[0], idx[2]); });
+             // clang-format on
++            if(!dynq.v_basis.empty())
++            {
++                double lo = std::numeric_limits<double>::infinity(), hi = -lo, off = 0;
++                o_host_result.ForEach([&](auto& self, auto i) {
++                    const double o = ck_tile::type_convert<float>(self(i));
++                    if(static_cast<ck_tile::index_t>(i[2]) == dynq.v_basis[1])
++                    {
++                        lo = std::min(lo, o);
++                        hi = std::max(hi, o);
++                    }
++                    else if(!(std::abs(o) <= off))
++                        off = std::abs(o);
++                });
++                basis_out << " " << wb << ":" << std::setprecision(9) << lo << "/" << hi << "/"
++                          << off;
++            }
+             if constexpr(std::is_same_v<DataTypeConfig, FmhaFwdFp8Bf16>)
+             {
+                 if(dynamic_q)
+@@ -3947,7 +4114,14 @@ fwd_result fmha_fwd_run(mode_enum mode,
+                             std::abs(static_cast<double>(ck_tile::type_convert<float>(self(i))) -
+                                      o_bf16q(i)));
+                     });
++                    add_rel_rms(o_host_result, o_bf16q);
++                    o_host_ref.ForEach([&](auto& self, auto i) {
++                        const double e = ck_tile::type_convert<float>(self(i)) - o_bf16q(i);
++                        rel_rms_ideal_num += e * e;
++                    });
+                 }
++                else
++                    add_rel_rms(o_host_result, o_host_ref);
+             }
+             // For the quantized paths two derived checks replace this one.
+             auto stock_check = [&] {
+@@ -4053,6 +4227,25 @@ fwd_result fmha_fwd_run(mode_enum mode,
+ 
+         if(dynamic_q)
+             std::cout << ", dynq_bf16q_err:" << dynq_bf16q_err << std::flush;
++        if constexpr(std::is_same_v<DataTypeConfig, FmhaFwdFp8Bf16>)
++        {
++            // the timing left the stream at fixed, 2 digits
++            const auto flags     = std::cout.flags();
++            const auto precision = std::cout.precision();
++            std::cout << std::scientific << std::setprecision(3) << ", rel_rms:";
++            if(0 < rel_rms_den)
++                std::cout << std::sqrt(rel_rms_num / rel_rms_den);
++            else
++                std::cout << "zero_ref";
++            if(dynamic_q && 0 < rel_rms_den)
++                std::cout << ", rel_rms_ideal:" << std::sqrt(rel_rms_ideal_num / rel_rms_den);
++            if(!dynq.v_basis.empty())
++                std::cout << ", v_descale:" << std::setprecision(9) << v_descale_host(0)
++                          << ", basis:" << basis_out.str();
++            std::cout << ", max_abs_err:" << max_abs_err << std::flush;
++            std::cout.flags(flags);
++            std::cout.precision(precision);
++        }
+ 
+         // a split-kv workspace row left unwritten shows as NaN in O, a nondeterministic run as a
+         // difference
+diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/block/block_fmha_splitkv_cluster_combine.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/block/block_fmha_splitkv_cluster_combine.hpp
+index c4446d0109e8..6adea95ca2eb 100644
+--- a/projects/composablekernel/include/ck_tile/ops/fmha/block/block_fmha_splitkv_cluster_combine.hpp
++++ b/projects/composablekernel/include/ck_tile/ops/fmha/block/block_fmha_splitkv_cluster_combine.hpp
+@@ -9,7 +9,9 @@ namespace ck_tile {
+ 
+ // How the workgroups of a split-KV tile combine the partial results of its splits themselves,
+ // for split kernels launched in workgroup clusters (see FmhaFwdSplitKVKernel). seqlen_q is 1, so
+-// a row is a Q head of the tile's head group.
++// a row is a Q head of the tile's head group; with kMergedQueries, row r is query token
++// r % seqlen_q of Q head r / seqlen_q (the split kernel's merged rows), and a Q head's rows are
++// seq_stride apart.
+ //
+ // A split leaves its O, divided by the row sum and in the output's type FinalODataType, in the
+ // leading bytes of its rows of the O workspace, and the LSE of its rows in the LSE workspace.
+@@ -23,7 +25,8 @@ template <typename OaccDataType_,
+           typename FinalODataType_,
+           typename LSEDataType_,
+           index_t kM0_,
+-          index_t kNumThreads_>
++          index_t kNumThreads_,
++          bool kMergedQueries_ = false>
+ struct BlockFmhaSplitKVClusterCombine
+ {
+     using OaccDataType   = remove_cvref_t<OaccDataType_>;
+@@ -32,6 +35,7 @@ struct BlockFmhaSplitKVClusterCombine
+ 
+     static constexpr index_t kM0         = kM0_;
+     static constexpr index_t kNumThreads = kNumThreads_;
++    static constexpr bool kMergedQueries = kMergedQueries_;
+     // workgroups of a cluster, and so shares of a tile's rows, at most
+     static constexpr index_t kMaxShares = 16;
+     // A row is combined by kThreadsPerRow threads, each with a 16-byte store of kDimsPerThread
+@@ -40,8 +44,18 @@ struct BlockFmhaSplitKVClusterCombine
+     static constexpr index_t kDimsPerThread = 16 / sizeof(FinalODataType);
+     static constexpr index_t kMaxHeadDim    = kThreadsPerRow * kDimsPerThread;
+ 
++    // with kMergedQueries, the stride of a query token in a Q head's rows
++    using SeqStride = std::conditional_t<kMergedQueries, index_t, null_type>;
++    // with kMergedQueries, seqlen_q and its magic numbers
++    struct MergedQueries
++    {
++        index_t seqlen_q;
++        mdiv2 seqlen_q_mdiv;
++    };
++    using Queries = std::conditional_t<kMergedQueries, MergedQueries, null_type>;
++
+     // The workspace of the tile's head group: row 0 of split 0. Strides in elements of
+-    // OaccDataType and of LSEDataType.
++    // OaccDataType and of LSEDataType; with kMergedQueries, the row strides are a Q head's.
+     struct Partials
+     {
+         OaccDataType* o;
+@@ -50,6 +64,8 @@ struct BlockFmhaSplitKVClusterCombine
+         index_t row_stride_lse;
+         index_t split_stride_o;
+         index_t split_stride_lse;
++        CK_TILE_NO_UNIQUE_ADDRESS SeqStride seq_stride_o   = {};
++        CK_TILE_NO_UNIQUE_ADDRESS SeqStride seq_stride_lse = {};
+     };
+ 
+     // The outputs of the tile's head group: row 0. lse is null without an LSE output.
+@@ -59,6 +75,8 @@ struct BlockFmhaSplitKVClusterCombine
+         LSEDataType* lse;
+         index_t row_stride_o;
+         index_t row_stride_lse;
++        CK_TILE_NO_UNIQUE_ADDRESS SeqStride seq_stride_o   = {};
++        CK_TILE_NO_UNIQUE_ADDRESS SeqStride seq_stride_lse = {};
+     };
+ 
+ #if defined(__gfx125__)
+@@ -71,24 +89,37 @@ struct BlockFmhaSplitKVClusterCombine
+                                        index_t i_split,
+                                        index_t num_splits,
+                                        index_t num_group_rows,
+-                                       index_t hdim_v)
++                                       index_t hdim_v,
++                                       const Queries& queries = {})
+     {
+-        if(num_splits > 1)
+-            cluster_sync_memory();
+-        else
+-        {
+-            // one split (with an LSE output): the rows were stored by the other waves of this
+-            // workgroup
+-            buffer_store_fence(0);
+-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+-            __builtin_amdgcn_s_barrier();
+-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+-        }
++        const auto sync = [&]() {
++            if(num_splits > 1)
++                cluster_sync_memory();
++            else
++            {
++                // one split (with an LSE output): the rows were stored by the other waves of this
++                // workgroup
++                buffer_store_fence(0);
++                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
++                __builtin_amdgcn_s_barrier();
++                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
++            }
++        };
+         // the splits padded to a power of two, so that a thread's loads are a constant count
+         const auto combine = [&](auto n) {
+             constexpr index_t kParts = decltype(n)::value;
+-            CombineRows<kParts, kParts, false, true>(
+-                parts, out, i_m0, 0, 1, num_splits, i_split, num_splits, num_group_rows, hdim_v);
++            CombineRows<kParts, kParts, false, true>(parts,
++                                                     out,
++                                                     i_m0,
++                                                     0,
++                                                     1,
++                                                     num_splits,
++                                                     i_split,
++                                                     num_splits,
++                                                     num_group_rows,
++                                                     hdim_v,
++                                                     queries,
++                                                     sync);
+         };
+         if(num_splits <= 2)
+             combine(number<2>{});
+@@ -115,15 +146,25 @@ struct BlockFmhaSplitKVClusterCombine
+                                                index_t num_group_rows,
+                                                index_t hdim_v,
+                                                int32_t* counters,
+-                                               void* smem)
++                                               void* smem,
++                                               const Queries& queries = {})
+     {
+         constexpr index_t kShares = kMaxShares;
+         const index_t count       = group_splits;
+         const index_t i_local     = i_split % count;
+         const index_t i_first     = i_split - i_local;
+-        cluster_sync_memory();
+-        CombineRows<kShares, kShares, false, false>(
+-            parts, out, i_m0, i_first, 1, count, i_local, count, num_group_rows, hdim_v);
++        CombineRows<kShares, kShares, false, false>(parts,
++                                                    out,
++                                                    i_m0,
++                                                    i_first,
++                                                    1,
++                                                    count,
++                                                    i_local,
++                                                    count,
++                                                    num_group_rows,
++                                                    hdim_v,
++                                                    queries,
++                                                    [] { cluster_sync_memory(); });
+ 
+         // The last cluster reads the rows at device scope (SCOPE_DEV) with no release / acquire
+         // around the count (their global_wb / global_inv cost more than the combine). That holds
+@@ -153,8 +194,18 @@ struct BlockFmhaSplitKVClusterCombine
+             return;
+         const auto combine = [&](auto n) {
+             constexpr index_t kParts = decltype(n)::value;
+-            CombineRows<kParts, kShares, true, true>(
+-                parts, out, i_m0, 0, count, clusters, i_local, count, num_group_rows, hdim_v);
++            CombineRows<kParts, kShares, true, true>(parts,
++                                                     out,
++                                                     i_m0,
++                                                     0,
++                                                     count,
++                                                     clusters,
++                                                     i_local,
++                                                     count,
++                                                     num_group_rows,
++                                                     hdim_v,
++                                                     queries,
++                                                     [] {});
+         };
+         if(clusters <= 2)
+             combine(number<2>{});
+@@ -174,7 +225,9 @@ struct BlockFmhaSplitKVClusterCombine
+     // partials are of the output's type, in the leading bytes of the workspace's rows.
+     // kDeviceScope: the partials were stored at device scope by other clusters.
+     // kToOutput: into the final output, else into slot i_first at device scope.
+-    template <index_t kParts, index_t kShares, bool kDeviceScope, bool kToOutput>
++    // sync: run by every thread between the offsets and the loads, the barrier that makes the
++    // partials visible (the offsets go under its wait for this workgroup's stores).
++    template <index_t kParts, index_t kShares, bool kDeviceScope, bool kToOutput, typename Sync>
+     CK_TILE_DEVICE static void CombineRows(const Partials& parts,
+                                            const Output& out,
+                                            index_t i_m0,
+@@ -184,7 +237,9 @@ struct BlockFmhaSplitKVClusterCombine
+                                            index_t i_share,
+                                            index_t num_shares,
+                                            index_t num_group_rows,
+-                                           index_t hdim_v)
++                                           index_t hdim_v,
++                                           const Queries& queries,
++                                           const Sync& sync)
+     {
+         constexpr index_t kDims    = kDimsPerThread;
+         constexpr index_t kThreads = kThreadsPerRow;
+@@ -212,8 +267,18 @@ struct BlockFmhaSplitKVClusterCombine
+         const index_t row_end  = min(row0 + rows_per, num_rows);
+         const index_t i_slot   = get_thread_id() / kThreads;
+         const index_t i_d      = (get_thread_id() % kThreads) * kDims;
+-        if(i_d >= hdim_v || row0 + i_slot >= row_end)
+-            return;
++        const bool idle        = i_d >= hdim_v || row0 + i_slot >= row_end;
++        // the offset of row i_row of the head group, in elements
++        const auto row_at = [&](auto i_row, index_t row_stride, [[maybe_unused]] auto seq_stride) {
++            if constexpr(kMergedQueries)
++            {
++                const auto i_head = static_cast<decltype(i_row)>(
++                    queries.seqlen_q_mdiv.div(static_cast<uint32_t>(i_row)));
++                return i_head * row_stride + (i_row - i_head * queries.seqlen_q) * seq_stride;
++            }
++            else
++                return i_row * row_stride;
++        };
+ 
+         using OaccVec = ext_vector_t<OaccDataType, kDims>;
+         using PartVec = thread_buffer<FinalODataType, kDims>;
+@@ -229,13 +294,21 @@ struct BlockFmhaSplitKVClusterCombine
+             static_for<0, kParts, 1>{}([&](auto s) {
+                 const index_t i_s = min(index_t{s}, num_parts - 1);
+                 lse_at[j][s] =
+-                    (i_s * lse_step + i_row * parts.row_stride_lse) * sizeof(LSEDataType);
++                    (i_s * lse_step + row_at(i_row, parts.row_stride_lse, parts.seq_stride_lse)) *
++                    sizeof(LSEDataType);
+                 // the thread's dims in the row of partial i_s
+-                o_at[j][s] = (i_s * o_step + i_row * parts.row_stride_o) * kOaccBytes +
+-                             i_d * sizeof(FinalODataType);
++                o_at[j][s] =
++                    (i_s * o_step + row_at(i_row, parts.row_stride_o, parts.seq_stride_o)) *
++                        kOaccBytes +
++                    i_d * sizeof(FinalODataType);
++                // here, ahead of sync: the compiler would sink them past it into the loads' branch
++                asm volatile("" : "+v"(lse_at[j][s]), "+v"(o_at[j][s]));
+             });
+         });
+         __builtin_amdgcn_sched_barrier(0);
++        sync();
++        if(idle)
++            return;
+         static_for<0, kRows, 1>{}([&](auto j) {
+             static_for<0, kParts, 1>{}([&](auto s) {
+                 if constexpr(kDeviceScope)
+@@ -297,12 +370,18 @@ struct BlockFmhaSplitKVClusterCombine
+                 static_for<0, kDims, 1>{}([&](auto d) {
+                     o_row[d] = type_convert<FinalODataType>(acc[decltype(d)::value] * rcp);
+                 });
+-                __builtin_memcpy(out.o + static_cast<long_index_t>(i_row) * out.row_stride_o + i_d,
++                __builtin_memcpy(out.o +
++                                     row_at(static_cast<long_index_t>(i_row),
++                                            out.row_stride_o,
++                                            out.seq_stride_o) +
++                                     i_d,
+                                  o_row,
+                                  sizeof(o_row));
+ 
+                 if(out.lse != nullptr && i_d == 0)
+-                    out.lse[static_cast<long_index_t>(i_row) * out.row_stride_lse] = lse_row();
++                    out.lse[row_at(
++                        static_cast<long_index_t>(i_row), out.row_stride_lse, out.seq_stride_lse)] =
++                        lse_row();
+             }
+             else
+             {
+@@ -317,14 +396,19 @@ struct BlockFmhaSplitKVClusterCombine
+                 amd_buffer_store_impl<FinalODataType, kDims, amd_buffer_coherence_enum::DEVICE>(
+                     v,
+                     o_acc_res,
+-                    i_row * parts.row_stride_o * kOaccBytes + i_d * sizeof(FinalODataType),
++                    row_at(i_row, parts.row_stride_o, parts.seq_stride_o) * kOaccBytes +
++                        i_d * sizeof(FinalODataType),
+                     0);
+                 if(i_d == 0)
+                 {
+                     thread_buffer<LSEDataType, 1> l;
+                     l[number<0>{}] = lse_row();
+                     amd_buffer_store_impl<LSEDataType, 1, amd_buffer_coherence_enum::DEVICE>(
+-                        l, lse_acc_res, i_row * parts.row_stride_lse * sizeof(LSEDataType), 0);
++                        l,
++                        lse_acc_res,
++                        row_at(i_row, parts.row_stride_lse, parts.seq_stride_lse) *
++                            sizeof(LSEDataType),
++                        0);
+                 }
+             }
+         });
+diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/block/block_masking.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/block/block_masking.hpp
+index d0b4ddd80933..0be607ded231 100644
+--- a/projects/composablekernel/include/ck_tile/ops/fmha/block/block_masking.hpp
++++ b/projects/composablekernel/include/ck_tile/ops/fmha/block/block_masking.hpp
+@@ -494,6 +494,21 @@ struct SimplifiedGenericAttentionMask
+         return SplitTileRange(origin_start, origin_end, width, num_splits, i_split);
+     }
+ 
++    // GetSplitTileRangeAlongX for the rows [i_y, i_y + num_rows), a count known at run time: from
++    // the start of the first row to the end of the last.
++    template <index_t TileWidth, typename NumSplits>
++    CK_TILE_HOST_DEVICE constexpr auto GetSplitTileRangeAlongXForRows(index_t i_y,
++                                                                      index_t num_rows,
++                                                                      number<TileWidth> width,
++                                                                      const NumSplits& num_splits,
++                                                                      index_t i_split) const
++    {
++        const index_t start = GetTileRangeAlongX(i_y, number<1>{}, width).at(number<0>{});
++        const index_t end =
++            GetTileRangeAlongX(i_y + num_rows - 1, number<1>{}, width).at(number<1>{});
++        return SplitTileRange(start, end, width, num_splits, i_split);
++    }
++
+     // GetSplitTileRangeAlongX for GetSinkTileRangeAlongX: the sink tiles go to split 0.
+     template <index_t TileHeight, index_t TileWidth>
+     CK_TILE_HOST_DEVICE constexpr auto GetSplitSinkTileRangeAlongX(index_t i_y,
+@@ -718,22 +733,37 @@ struct SimplifiedGenericAttentionMask
+ 
+ // A SimplifiedGenericAttentionMask seen by one split of the split-KV kernel: the tile range
+ // along X is the split's share of the mask range. With kMergedRows, the rows are the q heads of
+-// one kv head at query position 0 (seqlen_q == 1), so every row takes the mask of row 0.
++// one kv head. Without kMergedQueries, they are at query position 0 (seqlen_q == 1), so every row
++// takes the mask of row 0. With kMergedQueries, row r = h * seqlen_q + s takes the mask of query
++// position s = r mod seqlen_q, and seqlen_q (the mask's y_total) is at most the tile height.
+ // NumSplits_: index_t, or SplitCountMdiv to divide by the host's magic numbers.
+-template <typename Mask_, bool kMergedRows_, typename NumSplits_ = index_t>
++template <typename Mask_,
++          bool kMergedRows_,
++          typename NumSplits_  = index_t,
++          bool kMergedQueries_ = false>
+ struct SplitKVAttentionMask
+ {
+     using Mask = remove_cvref_t<Mask_>;
+ 
+-    static constexpr bool IsMasking   = Mask::IsMasking;
+-    static constexpr bool kMergedRows = kMergedRows_;
++    static constexpr bool IsMasking      = Mask::IsMasking;
++    static constexpr bool kMergedRows    = kMergedRows_;
++    static constexpr bool kMergedQueries = kMergedQueries_;
++    static_assert(!kMergedQueries || kMergedRows, "merged queries are merged rows");
+ 
+     static constexpr const char* name = Mask::name;
+ 
++    // seqlen_q_mdiv_: the magic numbers of seqlen_q, read with kMergedQueries only
+     CK_TILE_HOST_DEVICE
+-    SplitKVAttentionMask(const Mask& mask_, const NumSplits_& num_splits_, index_t i_split_)
++    SplitKVAttentionMask(const Mask& mask_,
++                         const NumSplits_& num_splits_,
++                         index_t i_split_,
++                         const mdiv2& seqlen_q_mdiv_ = {})
+         : mask(mask_), num_splits(num_splits_), i_split(i_split_)
+     {
++        if constexpr(kMergedQueries)
++            seqlen_q_mdiv = seqlen_q_mdiv_;
++        else
++            static_cast<void>(seqlen_q_mdiv_);
+     }
+ 
+     // A non-empty split starts on a multiple of XTile (SplitTileRange), which the vectorized paged
+@@ -742,7 +772,10 @@ struct SplitKVAttentionMask
+     CK_TILE_HOST_DEVICE constexpr auto
+     GetTileRangeAlongX(index_t i_y, number<YTile>, number<XTile>) const
+     {
+-        if constexpr(kMergedRows)
++        if constexpr(kMergedQueries && IsMasking)
++            return mask.GetSplitTileRangeAlongXForRows(
++                0, mask.GetYTotal(), number<XTile>{}, num_splits, i_split);
++        else if constexpr(kMergedRows)
+             return mask.GetSplitTileRangeAlongX(
+                 0, number<1>{}, number<XTile>{}, num_splits, i_split);
+         else
+@@ -752,14 +785,23 @@ struct SplitKVAttentionMask
+ 
+     CK_TILE_HOST_DEVICE constexpr auto IsOutOfBound(index_t i_y, index_t i_x) const
+     {
+-        return mask.IsOutOfBound(kMergedRows ? 0 : i_y, i_x);
++        if constexpr(kMergedQueries && IsMasking)
++        {
++            const auto i_head = static_cast<index_t>(seqlen_q_mdiv.div(static_cast<uint32_t>(i_y)));
++            return mask.IsOutOfBound(i_y - i_head * mask.GetYTotal(), i_x);
++        }
++        else
++            return mask.IsOutOfBound(kMergedRows ? 0 : i_y, i_x);
+     }
+ 
+     template <index_t TileHeight, index_t TileWidth>
+     CK_TILE_HOST_DEVICE constexpr auto
+     IsEdgeTile(index_t i_y, index_t i_x, number<TileHeight>, number<TileWidth>) const
+     {
+-        if constexpr(kMergedRows)
++        // with kMergedQueries, rows 0 to seqlen_q - 1: an edge tile of any query position
++        if constexpr(kMergedQueries && IsMasking)
++            return mask.IsEdgeTileForValidRows(0, i_x, number<TileHeight>{}, number<TileWidth>{});
++        else if constexpr(kMergedRows)
+             return mask.IsEdgeTile(0, i_x, number<1>{}, number<TileWidth>{});
+         else if constexpr(IsMasking)
+             return mask.IsEdgeTileForValidRows(i_y, i_x, number<TileHeight>{}, number<TileWidth>{});
+@@ -773,6 +815,7 @@ struct SplitKVAttentionMask
+     Mask mask;
+     NumSplits_ num_splits;
+     index_t i_split;
++    CK_TILE_NO_UNIQUE_ADDRESS std::conditional_t<kMergedQueries, mdiv2, null_type> seqlen_q_mdiv;
+ };
+ 
+ // clang-format off
+diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/kernel/fmha_fwd_splitkv_kernel.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/kernel/fmha_fwd_splitkv_kernel.hpp
+index c015efdf3510..86457244867f 100644
+--- a/projects/composablekernel/include/ck_tile/ops/fmha/kernel/fmha_fwd_splitkv_kernel.hpp
++++ b/projects/composablekernel/include/ck_tile/ops/fmha/kernel/fmha_fwd_splitkv_kernel.hpp
+@@ -83,6 +83,7 @@ struct FmhaFwdSplitKVKernel
+     using QInputDataType = remove_cvref_t<typename FmhaPipeline::Problem::QInputDataType>;
+     static constexpr bool kMergeNumHeadGroupsSeqLenQ =
+         FmhaPipeline::Problem::kMergeNumHeadGroupsSeqLenQ;
++    static constexpr bool kMergeSeqLenQ = FmhaPipeline::Problem::kMergeSeqLenQ;
+     using AttentionVariant = ck_tile::remove_cvref_t<typename FmhaPipeline::AttentionVariant>;
+     using FmhaMask         = ck_tile::remove_cvref_t<typename FmhaPipeline::FmhaMask>;
+     static constexpr bool kHasMask = FmhaMask::IsMasking;
+@@ -161,6 +162,9 @@ struct FmhaFwdSplitKVKernel
+     static_assert(!kClusterCombine ||
+                       (kMergeNumHeadGroupsSeqLenQ && !kIsGroupMode && kUsesTdmAffineDramPath),
+                   "cluster combine: merged-head batch mode on the gfx1250 TDM pipelines");
++    static_assert(!kMergeSeqLenQ ||
++                      (kPadSeqLenQ && kMergeNumHeadGroupsSeqLenQ && kIsVectorizedLayout),
++                  "merged seqlen_q > 1: the padded, merged-head vectorized decode");
+     // splits one cluster combines; a cluster holds at most 16 workgroups
+     static constexpr index_t kMaxClusterSplits = 16;
+     // the combine of the splits of a tile by the workgroups of its cluster(s); kBlockSize is the
+@@ -170,7 +174,8 @@ struct FmhaFwdSplitKVKernel
+                                                            FinalO,
+                                                            LSEDataType,
+                                                            FmhaPipeline::kM0,
+-                                                           kBlockSize>;
++                                                           kBlockSize,
++                                                           kMergeSeqLenQ>;
+     static_assert(kMaxClusterSplits == ClusterCombiner<int>::kMaxShares);
+     // The combine takes whole rows of one kN1 tile (see GetTileIndex), the partials share the
+     // workspace the kernel addresses in ODataType, and the stores of the rows drop those past
+@@ -376,12 +381,18 @@ struct FmhaFwdSplitKVKernel
+         // more than half of kMaxClusterSplits, and num_splits is a multiple of it. 0: one cluster.
+         ck_tile::index_t group_splits = 0;
+         // Several clusters only. counters_ptr: one int32 per (batch, grid y, m tile, split of a
+-        // cluster), which fits in batch * nhead_q * kMaxClusterSplits; zero before the launch,
+-        // which leaves them zero; launches that share them must not overlap. counter_heads: the
+-        // grid's y.
++        // cluster), which fits in batch * nhead_q * kMaxClusterSplits (merged queries: as long as
++        // seqlen_q <= kM0, a head group has no more m tiles than q heads); zero before the
++        // launch, which leaves them zero; launches that share them must not overlap.
++        // counter_heads: the grid's y.
+         int32_t* counters_ptr          = nullptr;
+         ck_tile::index_t counter_heads = 0;
+     };
++    // merged seqlen_q > 1: the output rows of a q head are stride_o apart
++    struct MergedQueriesCombineKargs : ClusterCombineKargs
++    {
++        ck_tile::index_t stride_o = 0;
++    };
+ 
+     struct BatchModeKargs
+         : CommonKargs,
+@@ -406,7 +417,11 @@ struct FmhaFwdSplitKVKernel
+         ck_tile::index_t batch_stride_lse_acc;
+         ck_tile::index_t batch_stride_o_acc;
+ 
+-        std::conditional_t<kClusterCombine, ClusterCombineKargs, EmptyKargs<6>> combine = {};
++        std::conditional_t<
++            kClusterCombine,
++            std::conditional_t<kMergeSeqLenQ, MergedQueriesCombineKargs, ClusterCombineKargs>,
++            EmptyKargs<6>>
++            combine = {};
+         // divisions by seqlen_q (the merged-row views) and by num_splits (the grid's x), set up
+         // by MakeKargs: computed on the device the magic numbers are a 64-bit division
+         mdiv2 seqlen_q_mdiv   = {};
+@@ -499,6 +514,9 @@ struct FmhaFwdSplitKVKernel
+               const void* k_descale_ptr = nullptr,
+               const void* v_descale_ptr = nullptr)
+     {
++        // merged queries: the mask of a tile and the counters' size both take seqlen_q <= kM0
++        if constexpr(kMergeSeqLenQ)
++            assert(seqlen_q <= FmhaPipeline::kM0);
+         Kargs kargs{{q_ptr,
+                      k_ptr,
+                      v_ptr,
+@@ -934,6 +952,7 @@ struct FmhaFwdSplitKVKernel
+     CK_TILE_DEVICE static Kargs WithPreload(Kargs kargs, Words... w)
+     {
+         static_assert(sizeof...(Words) == kPreloadWords);
++        static_assert(!kMergeSeqLenQ, "the preloaded entries take seqlen_q == 1");
+         const uint64_t words[kPreloadWords] = {w...};
+         PreloadKargs p;
+         __builtin_memcpy(&p, words, sizeof(p));
+@@ -1655,6 +1674,29 @@ struct FmhaFwdSplitKVKernel
+                                       smem_ptr,
+                                       sink_v);
+             }
++            else if constexpr(kMergeSeqLenQ)
++            {
++                // the merged rows' query positions take the magic numbers of seqlen_q
++                return FmhaPipeline{}(q_dram_input,
++                                      k_dram_window_lengths,
++                                      k_page_block_navigator,
++                                      v_dram_window_lengths,
++                                      v_page_block_navigator,
++                                      bias_dram_window,
++                                      lse_acc_dram_window,
++                                      num_splits,
++                                      i_split_,
++                                      mask,
++                                      position_encoding,
++                                      kargs.scale_s,
++                                      variant,
++                                      variant_params,
++                                      block_indices,
++                                      kv_l2p_offset,
++                                      smem_ptr,
++                                      sink_v,
++                                      kargs.seqlen_q_mdiv);
++            }
+             else
+             {
+                 return FmhaPipeline{}(q_dram_input,
+@@ -1723,7 +1765,88 @@ struct FmhaFwdSplitKVKernel
+                 sequence<kPadSeqLenQ, kPadHeadDimV>{});
+         };
+ 
+-        if constexpr(kClusterCombine)
++        if constexpr(kClusterCombine && kMergeSeqLenQ)
++        {
++            if(kargs.combine.o_ptr != nullptr)
++            {
++                using FinalODataType = FinalODataType_;
++                static_assert(sizeof(FinalODataType) <= sizeof(OaccDataType));
++                // Stores the tile in the output's type to the head group's merged rows at ptr: Q
++                // heads row_stride elements apart, their query tokens seq_stride apart.
++                const auto store_rows =
++                    [&](FinalODataType* ptr, index_t row_stride, index_t seq_stride) {
++                        const auto rows_dram = pad_tensor_view(
++                            transform_tensor_view(
++                                make_naive_tensor_view<address_space_enum::global>(
++                                    ptr,
++                                    make_tuple(kargs.nhead_ratio_qk, kargs.seqlen_q, kargs.hdim_v),
++                                    make_tuple(row_stride, seq_stride, 1),
++                                    number<FmhaPipeline::kAlignmentOacc>{},
++                                    number<1>{}),
++                                make_tuple(merge_rows, make_pass_through_transform(kargs.hdim_v)),
++                                make_tuple(sequence<0, 1>{}, sequence<2>{}),
++                                make_tuple(sequence<0>{}, sequence<1>{})),
++                            make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN1>{}),
++                            sequence<kPadSeqLenQ, kPadHeadDimV>{});
++                        auto rows_dram_window = make_tile_window(
++                            rows_dram,
++                            make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN1>{}),
++                            {i_m0, i_n1});
++                        store_tile(rows_dram_window, cast_tile_pk<FinalODataType>(o_acc_tile));
++                    };
++                if(kargs.num_splits == 1 && kargs.combine.lse_ptr == nullptr)
++                {
++                    store_rows(reinterpret_cast<FinalODataType*>(kargs.combine.o_ptr) +
++                                   static_cast<long_index_t>(i_nhead) * kargs.nhead_ratio_qk *
++                                       kargs.combine.nhead_stride_o +
++                                   static_cast<long_index_t>(i_batch) *
++                                       kargs.combine.batch_stride_o,
++                               kargs.combine.nhead_stride_o,
++                               kargs.combine.stride_o);
++                    return;
++                }
++                constexpr index_t kScale = sizeof(OaccDataType) / sizeof(FinalODataType);
++                store_rows(reinterpret_cast<FinalODataType*>(o_acc_ptr),
++                           kargs.nhead_stride_o_acc * kScale,
++                           kargs.stride_o_acc * kScale);
++
++                const auto parts = MakeCombinePartials(kargs, i_nhead, i_batch);
++                const auto out   = MakeCombineOutput(kargs, i_nhead, i_batch);
++                // the padding rows past the head group's are never stored
++                const index_t num_group_rows = kargs.nhead_ratio_qk * kargs.seqlen_q;
++                const typename ClusterCombiner<>::Queries queries{kargs.seqlen_q,
++                                                                  kargs.seqlen_q_mdiv};
++                if constexpr(kSeveralClusters)
++                    ClusterCombiner<>::CombineClusters(
++                        parts,
++                        out,
++                        i_m0,
++                        i_split,
++                        kargs.combine.group_splits,
++                        kargs.num_splits,
++                        num_group_rows,
++                        kargs.hdim_v,
++                        kargs.combine.counters_ptr +
++                            ((static_cast<long_index_t>(i_batch) * kargs.combine.counter_heads +
++                              i_nhead) *
++                                 NumTilesM(kargs) +
++                             i_tile_m) *
++                                kMaxClusterSplits,
++                        smem_ptr,
++                        queries);
++                else
++                    ClusterCombiner<>::Combine(parts,
++                                               out,
++                                               i_m0,
++                                               i_split,
++                                               kargs.num_splits,
++                                               num_group_rows,
++                                               kargs.hdim_v,
++                                               queries);
++                return;
++            }
++        }
++        else if constexpr(kClusterCombine)
+         {
+             if(kargs.combine.o_ptr != nullptr)
+             {
+@@ -1814,16 +1937,23 @@ struct FmhaFwdSplitKVKernel
+     MakeCombinePartials(const Kargs& kargs, index_t i_nhead, index_t i_batch)
+     {
+         const long_index_t i_head0 = static_cast<long_index_t>(i_nhead) * kargs.nhead_ratio_qk;
+-        return {reinterpret_cast<OaccDataType*>(kargs.o_acc_ptr) +
+-                    i_head0 * kargs.nhead_stride_o_acc +
+-                    static_cast<long_index_t>(i_batch) * kargs.batch_stride_o_acc,
+-                reinterpret_cast<LSEDataType*>(kargs.lse_acc_ptr) +
+-                    i_head0 * kargs.nhead_stride_lse_acc +
+-                    static_cast<long_index_t>(i_batch) * kargs.batch_stride_lse_acc,
+-                kargs.nhead_stride_o_acc,
+-                kargs.nhead_stride_lse_acc,
+-                kargs.split_stride_o_acc,
+-                kargs.split_stride_lse_acc};
++        typename ClusterCombiner<>::Partials parts{
++            reinterpret_cast<OaccDataType*>(kargs.o_acc_ptr) + i_head0 * kargs.nhead_stride_o_acc +
++                static_cast<long_index_t>(i_batch) * kargs.batch_stride_o_acc,
++            reinterpret_cast<LSEDataType*>(kargs.lse_acc_ptr) +
++                i_head0 * kargs.nhead_stride_lse_acc +
++                static_cast<long_index_t>(i_batch) * kargs.batch_stride_lse_acc,
++            kargs.nhead_stride_o_acc,
++            kargs.nhead_stride_lse_acc,
++            kargs.split_stride_o_acc,
++            kargs.split_stride_lse_acc};
++        // merged queries: the query tokens of the o_acc and lse_acc views
++        if constexpr(kMergeSeqLenQ)
++        {
++            parts.seq_stride_o   = kargs.stride_o_acc;
++            parts.seq_stride_lse = 1;
++        }
++        return parts;
+     }
+     template <bool Cond = kClusterCombine>
+     CK_TILE_DEVICE static std::enable_if_t<Cond, typename ClusterCombiner<>::Output>
+@@ -1831,16 +1961,25 @@ struct FmhaFwdSplitKVKernel
+     {
+         using FinalODataType       = FinalODataType_;
+         const long_index_t i_head0 = static_cast<long_index_t>(i_nhead) * kargs.nhead_ratio_qk;
+-        return {reinterpret_cast<FinalODataType*>(kargs.combine.o_ptr) +
+-                    i_head0 * kargs.combine.nhead_stride_o +
+-                    static_cast<long_index_t>(i_batch) * kargs.combine.batch_stride_o,
+-                kargs.combine.lse_ptr == nullptr
+-                    ? nullptr
+-                    : reinterpret_cast<LSEDataType*>(kargs.combine.lse_ptr) +
+-                          i_head0 * kargs.combine.nhead_stride_lse +
+-                          static_cast<long_index_t>(i_batch) * kargs.combine.batch_stride_lse,
+-                kargs.combine.nhead_stride_o,
+-                kargs.combine.nhead_stride_lse};
++        typename ClusterCombiner<>::Output out{
++            reinterpret_cast<FinalODataType*>(kargs.combine.o_ptr) +
++                i_head0 * kargs.combine.nhead_stride_o +
++                static_cast<long_index_t>(i_batch) * kargs.combine.batch_stride_o,
++            kargs.combine.lse_ptr == nullptr
++                ? nullptr
++                : reinterpret_cast<LSEDataType*>(kargs.combine.lse_ptr) +
++                      i_head0 * kargs.combine.nhead_stride_lse +
++                      static_cast<long_index_t>(i_batch) * kargs.combine.batch_stride_lse,
++            kargs.combine.nhead_stride_o,
++            kargs.combine.nhead_stride_lse};
++        // merged queries: O's query tokens stride_o apart, the LSE's (as the combine kernel's)
++        // next to each other
++        if constexpr(kMergeSeqLenQ)
++        {
++            out.seq_stride_o   = kargs.combine.stride_o;
++            out.seq_stride_lse = 1;
++        }
++        return out;
+     }
+ };
+ 
+diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_fwd_splitkv_pipeline_qr_ks_vs_tdm.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_fwd_splitkv_pipeline_qr_ks_vs_tdm.hpp
+index 00f976766f7a..d4e27ed9d6c0 100644
+--- a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_fwd_splitkv_pipeline_qr_ks_vs_tdm.hpp
++++ b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_fwd_splitkv_pipeline_qr_ks_vs_tdm.hpp
+@@ -93,6 +93,7 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVSTdm
+     // (seqlen_q == 1), so they all take the mask of row 0.
+     static constexpr bool kMaskRow0  = Problem::kMergeNumHeadGroupsSeqLenQ && FmhaMask::IsMasking;
+     static constexpr index_t kMaskM0 = kMaskRow0 ? 1 : kM0;
++    static_assert(!Problem::kMergeSeqLenQ, "qr_tdm split-kv merges seqlen_q 1 only");
+ 
+     // FmhaFwdSplitKVKernel has no name-based fallback (unlike fmha_fwd_kernel.hpp),
+     // so both must be declared: V is stepped by {kN0, 0}, which needs the
+@@ -1156,7 +1157,8 @@ struct BlockFmhaFwdSplitKVRangeProblem : Problem_
+ {
+     using FmhaMask              = SplitKVAttentionMask<typename Problem_::FmhaMask,
+                                                        Problem_::kMergeNumHeadGroupsSeqLenQ,
+-                                                       SplitCountMdiv>;
++                                                       SplitCountMdiv,
++                                                       Problem_::kMergeSeqLenQ>;
+     using RandValOutputDataType = uint8_t;
+ 
+     static constexpr bool kHasDropout     = false;
+@@ -1182,6 +1184,8 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVSTdmPingPong
+     static_assert(!Problem::kIsPagedKV && !detail::is_kv_vectorized_layout_v<Problem> &&
+                       !Problem::kHasSink && !Problem::kDoFp8StaticQuant,
+                   "qr_tdm_pingpong split-kv supports neither paged kv, sink nor fp8 static quant");
++    // its merged rows take the mask of row 0 (kMaskRow0)
++    static_assert(!Problem::kMergeSeqLenQ, "qr_tdm_pingpong split-kv merges seqlen_q 1 only");
+     // operator() takes the split count with the host's magic numbers, which group mode has not
+     static_assert(!Problem::kIsGroupMode, "qr_tdm_pingpong split-kv is batch mode only");
+ 
+@@ -1261,7 +1265,8 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVSTdmDecodePagedKV
+         return Base::LoadQ(q_dram_block_window_tmp);
+     }
+ 
+-    // q_dram_block_window_tmp: the Q window, or what LoadQ returned for it
++    // q_dram_block_window_tmp: the Q window, or what LoadQ returned for it; seqlen_q_mdiv: the
++    // magic numbers of seqlen_q, read with Problem::kMergeSeqLenQ only
+     template <typename QDramBlockWindowTmp,
+               typename KDramBlockWindowLengths,
+               typename KPageBlockNavigator,
+@@ -1289,7 +1294,8 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVSTdmDecodePagedKV
+                                         const BlockIndices&,
+                                         index_t, // kv_l2p_offset, unused
+                                         void* smem_ptr,
+-                                        float sink_v) const
++                                        float sink_v,
++                                        const mdiv2& seqlen_q_mdiv = {}) const
+     {
+         // K and V share one navigator; the windows start on a page and the pipeline turns the
+         // pages
+@@ -1302,7 +1308,7 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVSTdmDecodePagedKV
+                 k_page_block_navigator.make_v_page_view(0), Nav::v_page_lengths(), {0, 0}),
+             bias_dram_block_window_tmp,
+             lse_acc_dram_block_window_tmp,
+-            typename Base::FmhaMask{mask, num_splits, i_split},
++            typename Base::FmhaMask{mask, num_splits, i_split, seqlen_q_mdiv},
+             position_encoding,
+             scale_s,
+             smem_ptr,
+diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_problem.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_problem.hpp
+index fc0a3aec3fb8..fd041174e14d 100644
+--- a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_problem.hpp
++++ b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_problem.hpp
+@@ -299,6 +299,7 @@ struct BlockFmhaFwdSplitKVPipelineProblem
+     static constexpr bool kIsPagedKV                 = Traits::kIsPagedKV;
+     static constexpr bool kHasUnevenSplits           = kIsGroupMode || Traits::kHasUnevenSplits;
+     static constexpr bool kMergeNumHeadGroupsSeqLenQ = Traits::kMergeNumHeadGroupsSeqLenQ;
++    static constexpr bool kMergeSeqLenQ              = Traits::kMergeSeqLenQ;
+     static constexpr index_t kBlockPerCu             = Traits::kBlockPerCu;
+     static constexpr bool kHasSink                   = Traits::kHasSink;
+     static constexpr bool kPageShorterThanTile       = Traits::kPageShorterThanTile;
+diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv.hpp
+index b88142fdc551..dbc6dfbb7cc0 100644
+--- a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv.hpp
++++ b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv.hpp
+@@ -100,10 +100,11 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+     static constexpr bool kKLoadOnce = true;
+ 
+     static_assert(std::is_same_v<QDataType, fp8_t> && std::is_same_v<KDataType, fp8_t> &&
+-                      std::is_same_v<VDataType, fp8_t> && kFp8P && kN0 == 64 && kQKHeaddim == 128 &&
+-                      kSubQKHeaddim == kQKHeaddim && kK0 == kQKHeaddim && kN1 == kQKHeaddim &&
+-                      kK1 == kN0 && !Problem::kIsGroupMode,
+-                  "qr_tdm decode pagedkv: fp8 d128 batch mode, one 64-token page per tile");
++                      std::is_same_v<VDataType, fp8_t> && kFp8P && kN0 == 64 &&
++                      (kQKHeaddim == 64 || kQKHeaddim == 128) && kSubQKHeaddim == kQKHeaddim &&
++                      kK0 == kQKHeaddim && kN1 == kQKHeaddim && kK1 == kN0 &&
++                      !Problem::kIsGroupMode,
++                  "qr_tdm decode pagedkv: fp8 d64 or d128 batch mode, one 64-token page per tile");
+     static_assert(kIsVectorizedLayout && kNWarp > 1,
+                   "qr_tdm decode pagedkv: vectorized paged kv, the gemm_0 warps on N");
+     static_assert(!kHasSink && BiasEnum == BlockAttentionBiasEnum::NO_BIAS && !kHasLogitsSoftCap &&
+@@ -188,6 +189,24 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+         }
+     }
+ 
++    // The row reduction of a tile a lane holds one row of: the lane's elements as a tree, then
++    // the lanes of the row. block_tile_reduce chains them, one dependent op per element.
++    template <typename RowTile, typename Tile, typename ReduceFunc>
++    CK_TILE_DEVICE static RowTile ReduceRow(const Tile& tile, const ReduceFunc& reduce)
++    {
++        constexpr index_t n = Tile::get_thread_buffer_size();
++        static_assert(RowTile::get_thread_buffer_size() == 1 && is_power_of_two_integer(n));
++        auto buf = tile.get_thread_buffer();
++        static_for<0, integer_log2_floor(n), 1>{}([&](auto level) {
++            constexpr index_t half = n >> (level + 1);
++            static_for<0, half, 1>{}([&](auto i) { buf(i) = reduce(buf[i], buf[i + half]); });
++        });
++        RowTile row;
++        row.get_thread_buffer()(0) = buf[0];
++        ReduceRowSync(row, reduce);
++        return row;
++    }
++
+     // Initial row max and row sum (there is no sink, see the static_assert above).
+     template <typename RowTile>
+     CK_TILE_DEVICE static void InitRowMaxSum(RowTile& m, RowTile& l)
+@@ -293,7 +312,8 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+                                           bool is_last_tile,
+                                           index_t seqlen_k_end)
+     {
+-        if(is_last_tile)
++        // a full last tile has nothing past seqlen_k_end: skip the selects, a serial chain
++        if(is_last_tile && seqlen_k_end < k_start + kN0)
+         {
+             set_tile_if(s_acc, -numeric<SMPLComputeDataType>::infinity(), [&](auto tile_idx) {
+                 return seqlen_k_end <= k_start + tile_idx.at(I1);
+@@ -639,10 +659,8 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+             // STAGE 3, softmax
+             const auto s = cast_tile<SMPLComputeDataType>(s_acc);
+             {
+-                auto m_tile = block_tile_reduce<SMPLComputeDataType>(
+-                    s, sequence<1>{}, f_max, -numeric<SMPLComputeDataType>::infinity());
+-                ReduceRowSync(m_tile, f_max);
+-                m_w = max(m_w, m_tile.get_thread_buffer()[0] * s_scale);
++                const auto m_tile = ReduceRow<SRowTile>(s, f_max);
++                m_w               = max(m_w, m_tile.get_thread_buffer()[0] * s_scale);
+             }
+             const SMPLComputeDataType gap = m_w - m_base_w;
+             if(gap > 0)
+@@ -675,9 +693,7 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+                     min(__builtin_fmaf(s.get_thread_buffer()[i], s_scale, p_bias), kLog2PScale));
+             });
+             {
+-                auto l_tile = block_tile_reduce<SMPLComputeDataType>(
+-                    p_compute, sequence<1>{}, f_sum, SMPLComputeDataType{0});
+-                ReduceRowSync(l_tile, f_sum);
++                const auto l_tile = ReduceRow<SRowTile>(p_compute, f_sum);
+                 l_w += l_tile.get_thread_buffer()[0];
+             }
+ 
+@@ -1166,9 +1182,7 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+                 // STAGE 3, softmax on the warp's own keys. The row max of the tile first.
+                 const auto s = cast_tile<SMPLComputeDataType>(s_acc);
+                 {
+-                    auto m_warp = block_tile_reduce<SMPLComputeDataType>(
+-                        s, sequence<1>{}, f_max, -numeric<SMPLComputeDataType>::infinity());
+-                    ReduceRowSync(m_warp, f_max);
++                    const auto m_warp                  = ReduceRow<SaccRowTileType>(s, f_max);
+                     row_partial.get_thread_buffer()(0) = m_warp.get_thread_buffer()[0] * s_scale;
+                 }
+                 store_tile(max_lds_write_window, row_partial);
+@@ -1215,9 +1229,7 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+ 
+                 // the row sum of the warp's keys, and P as fp8 (rounded once)
+                 {
+-                    auto l_warp = block_tile_reduce<SMPLComputeDataType>(
+-                        p_compute, sequence<1>{}, f_sum, SMPLComputeDataType{0});
+-                    ReduceRowSync(l_warp, f_sum);
++                    const auto l_warp = ReduceRow<SaccRowTileType>(p_compute, f_sum);
+                     row_partial.get_thread_buffer()(0) = l_warp.get_thread_buffer()[0];
+                 }
+                 store_tile(sum_lds_write_window, row_partial);
+diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/tile_fmha_traits.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/tile_fmha_traits.hpp
+index 3b72f6d2d90c..45c15e06fd8b 100644
+--- a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/tile_fmha_traits.hpp
++++ b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/tile_fmha_traits.hpp
+@@ -172,7 +172,8 @@ template <bool kPadSeqLenQ_ /* padding for seqlen_q */,
+           bool kPageShorterThanTile_               = false,
+           BlockAttentionQuantScaleEnum QScaleEnum_ = BlockAttentionQuantScaleEnum::NO_SCALE,
+           BlockAttentionKVCacheMemoryLayoutEnum kKVMemoryLayout_ =
+-              BlockAttentionKVCacheMemoryLayoutEnum::LINEAR_LAYOUT>
++              BlockAttentionKVCacheMemoryLayoutEnum::LINEAR_LAYOUT,
++          bool kMergeSeqLenQ_ = false /* merged rows of seqlen_q > 1 */>
+ struct TileFmhaFwdSplitKVTraits
+ {
+     static constexpr bool kPadSeqLenQ       = kPadSeqLenQ_;
+@@ -188,6 +189,7 @@ struct TileFmhaFwdSplitKVTraits
+     // determine if some split (length) is not divisible by tile size
+     static constexpr bool kHasUnevenSplits           = kHasUnevenSplits_;
+     static constexpr bool kMergeNumHeadGroupsSeqLenQ = kMergeNumHeadGroupsSeqLenQ_;
++    static constexpr bool kMergeSeqLenQ              = kMergeSeqLenQ_;
+     static constexpr index_t kBlockPerCu             = kBlockPerCu_;
+     static constexpr bool kHasSink                   = kHasSink_;
+     static constexpr bool kPageShorterThanTile       = kPageShorterThanTile_;
+diff --git a/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd.cpp b/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd.cpp
+index a0737d925c4b..dc06944d53a2 100644
+--- a/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd.cpp
++++ b/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd.cpp
+@@ -4017,6 +4017,13 @@ struct VectorizedKVCase
+     int cluster_splits = -1;
+     // the splits the launch takes, when not num_splits; -1: not checked
+     int splits_taken = -1;
++    int hdim         = 128;
++    // query tokens a sequence, Q / O layout (bhsd, or bshd) and Q descale
++    int seqlen_q       = 1;
++    bool i_perm        = true;
++    bool o_perm        = true;
++    std::string qscale = "pt"; // pt | dynq
++    fmha_fwd_dynq_options dynq{};
+ };
+ 
+ // The cluster_splits the api printed for the first launch; -1 without one.
+@@ -4059,6 +4066,48 @@ static Case With(Case c, Edit&& edit)
+     return c;
+ }
+ 
++// The cases again at d64, each named d64_<name>
++template <typename Case>
++static std::vector<Case> WithD64(std::vector<Case> cases)
++{
++    const std::size_t n = cases.size();
++    for(std::size_t i = 0; i < n; ++i)
++        cases.push_back(With(cases[i], [](auto& c) {
++            c.name = "d64_" + c.name;
++            c.hdim = 64;
++        }));
++    return cases;
++}
++
++// seqlen_q tokens a sequence over 2 kv heads, named d64_<name> at d64; pack_gqa 0
++static VectorizedKVCase MultiQVectorizedKV(std::string name,
++                                           int hdim,
++                                           int seqlen_q,
++                                           int nhead,
++                                           int batch,
++                                           std::vector<int> seqlen_k,
++                                           int num_splits,
++                                           std::string mask)
++{
++    auto c = VectorizedKV((hdim == 64 ? "d64_" : "") + std::move(name),
++                          batch,
++                          2,
++                          std::move(seqlen_k),
++                          num_splits,
++                          std::move(mask));
++    c.hdim     = hdim;
++    c.seqlen_q = seqlen_q;
++    c.nhead    = nhead;
++    c.pack_gqa = 0;
++    return c;
++}
++
++// the tile of the fp8bf16 decode instances
++static std::string Fp8Bf16DecodeTile(int hdim)
++{
++    return hdim == 64 ? "_b16x64x64x64x64x64_" : "_b16x64x128x128x64x128_";
++}
++
+ static std::vector<VectorizedKVCase> VectorizedKVCases()
+ {
+     const std::string no_mask = "0";
+@@ -4074,7 +4123,7 @@ static std::vector<VectorizedKVCase> VectorizedKVCases()
+     const auto fault       = [](auto& c) { c.kv.bt_fill = "fault"; };
+     const auto diff_linear = [](auto& c) { c.kv.diff_linear = true; };
+     const auto clusters    = [](int n) { return [n](auto& c) { c.cluster_splits = n; }; };
+-    return {
++    auto cases = WithD64(std::vector<VectorizedKVCase>{
+         // one sequence: 129 over 3 splits ends a split inside the last page, 2080 ends a tile at
+         // 32 keys, 3000 starts the window mid page, ctx 1 over 32 splits leaves 31 empty
+         VectorizedKV("ctx1_ns1", 1, 1, {1}, 1, no_mask),
+@@ -4171,7 +4220,255 @@ static std::vector<VectorizedKVCase> VectorizedKVCases()
+              }),
+         With(VectorizedKV("gqa34_hk2_ns0_swa", 2, 2, {5000, 9000}, 0, swa),
+              [](auto& c) { c.nhead = 68; }),
++    });
++    // d64 decode of 16 q heads over 2 kv heads at the deployment's split counts, bs16 and bs64
++    const auto d64 = [](auto& c) { c.hdim = 64; };
++    for(int b : {16, 64})
++        for(const auto& [mask_name, mask] : {std::pair{"swa", swa}, std::pair{"full", no_mask}})
++            cases.push_back(With(VectorizedKV("d64_hk2_b" + std::to_string(b) + "_ctx8192_ns0_" +
++                                                  mask_name,
++                                              b,
++                                              2,
++                                              std::vector<int>(b, 8192),
++                                              0,
++                                              mask),
++                                 d64));
++    // Speculative decoding's verify: seqlen_q tokens a sequence, causal from the bottom right (row
++    // s sees keys up to seqlen_k - seqlen_q + s). Up to a 16-row tile of them, the decode instances
++    // merge the q heads of a kv head into the rows (h * seqlen_q + s), each row on the mask of its
++    // query token. pack_gqa 0: the runner leaves the heads apart for the kernel to merge.
++    const auto multi_q = MultiQVectorizedKV;
++    const std::vector<int> b16(16, 8192);
++    const auto bshd = [](auto& c) {
++        c.i_perm = false;
++        c.o_perm = false;
++    };
++    // a Q scale a row, amax 2^-8 .. 2^7 by row, and a Q head of zeros
++    const auto dynq_range = [](auto& c) {
++        c.qscale          = "dynq";
++        c.dynq.q_fill     = "range";
++        c.dynq.zero_heads = {3};
++    };
++    const auto dynq = [](auto& c) { c.qscale = "dynq"; };
++    for(int hdim : {64, 128})
++    {
++        // 70 keys: the last row reaches the second tile, the first does not
++        cases.push_back(multi_q("sq8_hk2_ctx70_ns1_causal", hdim, 8, 16, 1, {70}, 1, causal));
++        cases.push_back(multi_q("sq8_hk2_ctx129_ns2_causal", hdim, 8, 16, 1, {129}, 2, causal));
++        // a head group (6) apart from seqlen_q (3): 18 rows over two tiles
++        cases.push_back(multi_q("sq3_h12_hk2_ctx70_ns1_causal", hdim, 3, 12, 1, {70}, 1, causal));
++        // the window's left end per row: 60 for row 0, 67 for row 7
++        cases.push_back(multi_q("sq8_hk2_ctx2115_ns2_swa", hdim, 8, 16, 1, {2115}, 2, swa));
++        cases.push_back(
++            With(multi_q("sq8_hk2_ctx2115_ns2_swa_dynq_range", hdim, 8, 16, 1, {2115}, 2, swa),
++                 dynq_range));
++    }
++    for(auto c : std::vector<VectorizedKVCase>{
++            multi_q("sq8_hk2_ctx70_ns2_causal", 64, 8, 16, 1, {70}, 2, causal),
++            multi_q("sq8_hk2_ctx129_ns1_causal", 64, 8, 16, 1, {129}, 1, causal),
++            multi_q("sq3_h12_hk2_ctx2115_ns2_swa", 64, 3, 12, 1, {2115}, 2, swa),
++            // the window's left end around a tile edge, for row 0 and for row 7
++            multi_q("sq8_hk2_ctx2114_ns2_swa", 64, 8, 16, 1, {2114}, 2, swa),
++            multi_q("sq8_hk2_ctx2116_ns2_swa", 64, 8, 16, 1, {2116}, 2, swa),
++            multi_q("sq8_hk2_ctx2119_ns2_swa", 64, 8, 16, 1, {2119}, 2, swa),
++            multi_q("sq8_hk2_ctx2115_ns4_swa", 64, 8, 16, 1, {2115}, 4, swa),
++            // the magic numbers of seqlen_q; 16 tokens fill the tile, 17 are not merged
++            multi_q("sq3_hk2_ctx129_ns2_causal", 64, 3, 16, 1, {129}, 2, causal),
++            multi_q("sq5_hk2_ctx129_ns2_causal", 64, 5, 16, 1, {129}, 2, causal),
++            multi_q("sq7_hk2_ctx129_ns2_causal", 64, 7, 16, 1, {129}, 2, causal),
++            multi_q("sq16_hk2_ctx129_ns2_causal", 64, 16, 16, 1, {129}, 2, causal),
++            multi_q("sq17_hk2_ctx129_ns2_causal", 64, 17, 16, 1, {129}, 2, causal),
++            // batches at the runner's split counts
++            multi_q("sq8_hk2_b16_ctx8192_ns0_swa", 64, 8, 16, 16, b16, 0, swa),
++            multi_q("sq8_hk2_b16_ctx8192_ns0_causal", 64, 8, 16, 16, b16, 0, causal),
++            With(multi_q("sq8_hk2_b4_ns0_swa_dynq", 64, 8, 16, 4, {70, 2115, 3000, 9000}, 0, swa),
++                 dynq),
++            With(multi_q("sq8_hk2_ctx129_ns2_causal_dynq_range", 64, 8, 16, 1, {129}, 2, causal),
++                 dynq_range),
++            // bshd Q and O
++            With(multi_q("sq8_hk2_ctx129_ns1_causal_bshd", 64, 8, 16, 1, {129}, 1, causal), bshd),
++            With(multi_q("sq8_hk2_ctx2115_ns2_swa_bshd", 64, 8, 16, 1, {2115}, 2, swa), bshd),
++            With(multi_q("sq3_h12_hk2_ctx70_ns2_causal_bshd", 64, 3, 12, 1, {70}, 2, causal), bshd),
++            With(multi_q("sq8_hk2_ctx129_ns2_causal_bshd_dynq", 64, 8, 16, 1, {129}, 2, causal),
++                 [&](auto& c) {
++                     bshd(c);
++                     dynq_range(c);
++                 }),
++            // without a mask: the kernel merges (pack_gqa 0), or the runner folds the heads into
++            // 64 rows of one head, which the kernel does not merge (pack_gqa 1)
++            multi_q("sq8_hk2_ctx129_ns2_nomask_nopack", 64, 8, 16, 1, {129}, 2, no_mask),
++            With(multi_q("sq8_hk2_ctx129_ns2_nomask_pack", 64, 8, 16, 1, {129}, 2, no_mask),
++                 [](auto& c) { c.pack_gqa = 1; }),
++        })
++        cases.push_back(std::move(c));
++    // One split without an LSE output writes the merged rows to O itself (cluster_splits 1); an
++    // LSE output or more splits combine in the kernel as well. The reruns start from a NaN O.
++    const auto nolse = [](int cluster_splits) {
++        return [cluster_splits](auto& c) {
++            c.lse            = false;
++            c.cluster_splits = cluster_splits;
++        };
+     };
++    for(int hdim : {64, 128})
++    {
++        cases.push_back(
++            With(multi_q("sq8_hk2_ctx70_ns1_causal_nolse", hdim, 8, 16, 1, {70}, 1, causal),
++                 nolse(1)));
++        cases.push_back(
++            With(multi_q("sq3_h12_hk2_ctx70_ns1_causal_nolse", hdim, 3, 12, 1, {70}, 1, causal),
++                 [&](auto& c) {
++                     nolse(1)(c);
++                     c.rerun = 1;
++                 }));
++        cases.push_back(With(
++            multi_q("sq3_h12_hk2_ctx70_ns1_causal_bshd_nolse", hdim, 3, 12, 1, {70}, 1, causal),
++            [&](auto& c) {
++                bshd(c);
++                nolse(1)(c);
++                c.rerun = 1;
++            }));
++    }
++    for(auto c : std::vector<VectorizedKVCase>{
++            With(multi_q("sq8_hk2_ctx2115_ns1_swa_nolse", 64, 8, 16, 1, {2115}, 1, swa), nolse(1)),
++            With(multi_q("sq8_hk2_ctx129_ns1_nomask_nopack_nolse", 64, 8, 16, 1, {129}, 1, no_mask),
++                 nolse(1)),
++            With(multi_q("sq8_hk2_ctx129_ns1_causal_bshd_nolse", 64, 8, 16, 1, {129}, 1, causal),
++                 [&](auto& c) {
++                     bshd(c);
++                     nolse(1)(c);
++                 }),
++            With(multi_q("sq8_hk2_ctx2115_ns1_swa_bshd_nolse", 64, 8, 16, 1, {2115}, 1, swa),
++                 [&](auto& c) {
++                     bshd(c);
++                     nolse(1)(c);
++                 }),
++            // bhsd Q, bshd O
++            With(multi_q("sq3_h12_hk2_ctx70_ns1_causal_obshd_nolse", 64, 3, 12, 1, {70}, 1, causal),
++                 [&](auto& c) {
++                     c.o_perm = false;
++                     nolse(1)(c);
++                 }),
++            With(multi_q(
++                     "sq8_hk2_ctx129_ns1_causal_dynq_range_nolse", 64, 8, 16, 1, {129}, 1, causal),
++                 [&](auto& c) {
++                     dynq_range(c);
++                     nolse(1)(c);
++                 }),
++            With(multi_q("sq8_hk2_ctx129_ns2_causal_nolse", 64, 8, 16, 1, {129}, 2, causal),
++                 nolse(2)),
++            With(multi_q("sq8_hk2_ctx70_ns1_causal_lse", 64, 8, 16, 1, {70}, 1, causal),
++                 clusters(1)),
++        })
++        cases.push_back(std::move(c));
++    // The splits of the merged rows combine in the kernel: a cluster of them, or several
++    // clusters a tile. 18 rows (6 q heads x 3 tokens) leave 14 padding rows in the second tile,
++    // which no share may store; 3 and 12 splits a cluster take shares of rows that do not
++    // divide the tile.
++    const auto clusters_rerun = [](int n) {
++        return [n](auto& c) {
++            c.cluster_splits = n;
++            c.rerun          = 1;
++        };
++    };
++    const auto obshd = [](auto& c) { c.o_perm = false; };
++    for(auto c : std::vector<VectorizedKVCase>{
++            With(multi_q("sq3_h12_hk2_ctx1000_ns1_causal_obshd", 64, 3, 12, 1, {1000}, 1, causal),
++                 [&](auto& c) {
++                     obshd(c);
++                     clusters_rerun(1)(c);
++                 }),
++            With(multi_q("sq3_h12_hk2_ctx1000_ns2_causal_obshd", 64, 3, 12, 1, {1000}, 2, causal),
++                 [&](auto& c) {
++                     obshd(c);
++                     clusters_rerun(2)(c);
++                 }),
++            With(multi_q("sq3_h12_hk2_ctx1000_ns4_causal_obshd", 64, 3, 12, 1, {1000}, 4, causal),
++                 [&](auto& c) {
++                     obshd(c);
++                     clusters_rerun(4)(c);
++                 }),
++            With(multi_q("sq3_h12_hk2_ctx3000_ns4_causal_obshd", 128, 3, 12, 1, {3000}, 4, causal),
++                 [&](auto& c) {
++                     obshd(c);
++                     clusters_rerun(4)(c);
++                 }),
++            // the LSE output of the merged rows
++            With(multi_q("sq8_hk2_ctx1000_ns2_causal_lse", 64, 8, 16, 1, {1000}, 2, causal),
++                 clusters(2)),
++            // bshd Q and O
++            With(multi_q("sq8_hk2_ctx1000_ns1_causal_bshd", 64, 8, 16, 1, {1000}, 1, causal),
++                 [&](auto& c) {
++                     bshd(c);
++                     clusters(1)(c);
++                 }),
++            With(multi_q("sq8_hk2_ctx1000_ns2_causal_bshd", 64, 8, 16, 1, {1000}, 2, causal),
++                 [&](auto& c) {
++                     bshd(c);
++                     clusters(2)(c);
++                 }),
++            With(multi_q("sq8_hk2_ctx1000_ns2_causal_bshd_nolse", 64, 8, 16, 1, {1000}, 2, causal),
++                 [&](auto& c) {
++                     bshd(c);
++                     nolse(2)(c);
++                 }),
++            With(multi_q("sq3_h12_hk2_ctx3000_ns2_causal", 64, 3, 12, 1, {3000}, 2, causal),
++                 clusters_rerun(2)),
++            With(multi_q("sq3_h12_hk2_ctx3000_ns3_causal", 64, 3, 12, 1, {3000}, 3, causal),
++                 clusters_rerun(3)),
++            With(multi_q("sq3_h12_hk2_ctx3000_ns4_causal", 64, 3, 12, 1, {3000}, 4, causal),
++                 clusters_rerun(4)),
++            With(multi_q("sq3_h12_hk2_ctx3000_ns8_causal", 64, 3, 12, 1, {3000}, 8, causal),
++                 clusters_rerun(8)),
++            With(multi_q("sq3_h12_hk2_ctx3000_ns16_causal", 64, 3, 12, 1, {3000}, 16, causal),
++                 clusters_rerun(16)),
++            // several clusters a tile; the reruns take the counters the launch before left
++            With(multi_q("sq3_h12_hk2_ctx20000_ns32_causal", 64, 3, 12, 1, {20000}, 32, causal),
++                 [](auto& c) {
++                     c.cluster_splits = 16;
++                     c.rerun          = 2;
++                 }),
++            With(multi_q("sq3_h12_hk2_ctx20000_ns24_causal", 64, 3, 12, 1, {20000}, 24, causal),
++                 clusters_rerun(12)),
++            With(multi_q("sq8_hk2_ctx20000_ns32_causal_bshd", 64, 8, 16, 1, {20000}, 32, causal),
++                 [&](auto& c) {
++                     bshd(c);
++                     clusters(16)(c);
++                 }),
++            // 25 splits: no cluster size divides them, so the launch takes 24, as 2 x 12
++            With(multi_q("sq3_h12_hk2_ctx20000_ns25_causal", 64, 3, 12, 1, {20000}, 25, causal),
++                 [](auto& c) {
++                     c.cluster_splits = 12;
++                     c.splits_taken   = 24;
++                 }),
++            // causal from the top left: the keys of the second split are masked in every row
++            With(multi_q("sq8_hk2_ctx1000_ns2_t", 64, 8, 16, 1, {1000}, 2, "t"), clusters(2)),
++        })
++        cases.push_back(std::move(c));
++    // 16 tokens: a head group takes as many m tiles as it has q heads, the counters all of theirs
++    for(int hdim : {64, 128})
++    {
++        cases.push_back(With(multi_q("sq16_hk2_b2_ctx20000_ns32_causal_bshd",
++                                     hdim,
++                                     16,
++                                     16,
++                                     2,
++                                     {20000, 20000},
++                                     32,
++                                     causal),
++                             [&](auto& c) {
++                                 bshd(c);
++                                 c.cluster_splits = 16;
++                                 c.rerun          = 2;
++                             }));
++        cases.push_back(
++            With(multi_q("sq16_hk1_ctx20000_ns32_causal", hdim, 16, 16, 1, {20000}, 32, causal),
++                 [](auto& c) {
++                     c.nhead_k        = 1;
++                     c.cluster_splits = 16;
++                     c.rerun          = 2;
++                 }));
++    }
++    return cases;
+ }
+ 
+ class SplitKVVectorizedKV : public TestWithParam<VectorizedKVCase>
+@@ -4200,31 +4497,31 @@ TEST_P(SplitKVVectorizedKV, DataTypeConfig)
+         c.batch,
+         c.nhead,
+         c.nhead_k,
+-        {1},
++        {c.seqlen_q},
+         c.seqlen_k,
+-        128,
+-        128,
+-        0,     // seqlen_knew
+-        {-1},  // seqlen_qpads
+-        {-1},  // seqlen_kpads
+-        {},    // q_eff_lens_per_batch
+-        {},    // kv_eff_lens_per_batch
+-        0,     // rotary_dim
+-        true,  // i_perm
+-        true,  // o_perm
+-        0,     // scale_s
+-        0,     // logits_soft_cap
+-        true,  // is_v_rowmajor
+-        c.lse, // lse
+-        64,    // page_block_size
+-        false, // use_cache_batch_idx
+-        "n",   // bias_str
+-        0.0f,  // p_drop
+-        0,     // drop_seed
+-        0,     // drop_offset
+-        false, // drop_prefs
++        c.hdim,
++        c.hdim,
++        0,        // seqlen_knew
++        {-1},     // seqlen_qpads
++        {-1},     // seqlen_kpads
++        {},       // q_eff_lens_per_batch
++        {},       // kv_eff_lens_per_batch
++        0,        // rotary_dim
++        c.i_perm, // i_perm
++        c.o_perm, // o_perm
++        0,        // scale_s
++        0,        // logits_soft_cap
++        true,     // is_v_rowmajor
++        c.lse,    // lse
++        64,       // page_block_size
++        false,    // use_cache_batch_idx
++        "n",      // bias_str
++        0.0f,     // p_drop
++        0,        // drop_seed
++        0,        // drop_offset
++        false,    // drop_prefs
+         c.mask,
+-        "pt",
++        c.qscale,
+         true, // is_rotary_interleaved
+         c.num_splits,
+         "3",
+@@ -4239,12 +4536,16 @@ TEST_P(SplitKVVectorizedKV, DataTypeConfig)
+         c.kv,
+         // every case is also replayed from a HIP graph of a few calls: the splits of a tile are
+         // a workgroup cluster, which the capture has to keep
+-        fmha_fwd_splitkv_options{c.rerun, 4});
++        fmha_fwd_splitkv_options{c.rerun, 4},
++        c.dynq);
+     const std::string out = testing::internal::GetCapturedStdout();
+     ASSERT_EQ(result, fwd_result::success) << out;
+     // the vectorized instance ran, through the split-kv api even with one split
+-    EXPECT_NE(out.find("_b16x64x128x128x64x128_"), std::string::npos) << out;
+-    EXPECT_NE(out.find("_pagedkv_nsink_pertensor_vectorized"), std::string::npos) << out;
++    EXPECT_NE(out.find(Fp8Bf16DecodeTile(c.hdim)), std::string::npos) << out;
++    EXPECT_NE(out.find("_pagedkv_nsink_" + std::string(c.qscale == "dynq" ? "dynq" : "pertensor") +
++                       "_vectorized"),
++              std::string::npos)
++        << out;
+     if(0 <= c.cluster_splits && HasFullCluster())
+         EXPECT_EQ(PrintedClusterSplits(out), c.cluster_splits) << out;
+     if(0 <= c.splits_taken && HasFullCluster())
+@@ -4424,12 +4725,12 @@ static std::vector<VectorizedKVRejectCase> VectorizedKVRejectCases()
+     // instances, R14 leaves out a descale the kernel would read
+     return {
+         {"R1_fp16", [](auto& traits, auto&) { traits.data_type = "fp16"; }},
+-        {"R2_hdim64",
++        {"R2_hdim96",
+          [](auto& traits, auto& args) {
+-             traits.hdim_q = 64;
+-             traits.hdim_v = 64;
+-             args.hdim_q   = 64;
+-             args.hdim_v   = 64;
++             traits.hdim_q = 96;
++             traits.hdim_v = 96;
++             args.hdim_q   = 96;
++             args.hdim_v   = 96;
+          }},
+         {"R3_group", [](auto& traits, auto&) { traits.is_group_mode = true; }},
+         {"R4_sink", [](auto& traits, auto&) { traits.has_sink = true; }},
+@@ -4498,6 +4799,7 @@ struct DynQCase
+     bool lse           = true;
+     float p_drop       = 0.0f;
+     int cluster_splits = -1; // see VectorizedKVCase
++    int hdim           = 128;
+ };
+ 
+ static DynQCase DynQ(std::string name,
+@@ -4529,7 +4831,7 @@ static std::vector<DynQCase> DynQCases()
+         c.dynq.k_descale = 0.25f;
+         c.dynq.diff_pt   = true;
+     };
+-    return {
++    return WithD64(std::vector<DynQCase>{
+         // linear K/V: one split (still on the split-kv kernel), a partial last tile, an unpadded
+         // seqlen_k (2048), 32 splits
+         DynQ("lin_ctx1_ns1", 1, 1, {1}, 1, no_mask, false),
+@@ -4568,7 +4870,7 @@ static std::vector<DynQCase> DynQCases()
+         With(DynQ("lin_ctx1000_nsauto_dropout", 1, 1, {1000}, 0, no_mask, false),
+              [](auto& c) { c.p_drop = 0.1f; }),
+         DynQ("v5_ctx1000_nsauto", 1, 1, {1000}, 0, no_mask, true),
+-    };
++    });
+ }
+ 
+ class SplitKVDynQ : public TestWithParam<DynQCase>
+@@ -4603,8 +4905,8 @@ TEST_P(SplitKVDynQ, DataTypeConfig)
+         c.nhead_k,
+         {1},
+         c.seqlen_k,
+-        128,
+-        128,
++        c.hdim,
++        c.hdim,
+         0,     // seqlen_knew
+         {-1},  // seqlen_qpads
+         {-1},  // seqlen_kpads
+@@ -4643,7 +4945,9 @@ TEST_P(SplitKVDynQ, DataTypeConfig)
+     const std::string out = testing::internal::GetCapturedStdout();
+     ASSERT_EQ(result, fwd_result::success) << out;
+     // the dynamic Q instance ran, through the split-kv api even with one split
+-    EXPECT_NE(out.find(c.vectorized ? "_b16x64x128x128x64x128_" : "_b16x128x128x128x128x128_"),
++    // linear K/V at d128 runs on the 128-key tile
++    EXPECT_NE(out.find(!c.vectorized && c.hdim == 128 ? std::string("_b16x128x128x128x128x128_")
++                                                      : Fp8Bf16DecodeTile(c.hdim)),
+               std::string::npos)
+         << out;
+     const std::string kernel_tail = c.vectorized ? "_nsink_dynq_vectorized, " : "_nsink_dynq, ";
+@@ -5092,6 +5396,28 @@ TEST_P(SplitKVFp8Vectorized, LargeScores)
+ 
+ #endif // CK_TILE_FMHA_FWD_SPLITKV_API
+ 
++// An error bound of 48.5 rounds e^(-48.5) - 1 to -1, the bound must stay finite all the same.
++TEST(TestCkTileFmhaFwd, LseErrorBounds)
++{
++    constexpr double kInf = std::numeric_limits<double>::infinity();
++
++    lse_error_bounds one_key;
++    one_key.add(100, 48.5);
++    for(double o : {100., 51.5, 148.5})
++        EXPECT_TRUE(one_key.contains(o, 100)) << o;
++    for(double o : {0., 51., 149., std::nan(""), kInf, -kInf})
++        EXPECT_FALSE(one_key.contains(o, 100)) << o;
++
++    lse_error_bounds sink;
++    sink.add(2, 0);
++    EXPECT_TRUE(sink.contains(2, 2));
++    EXPECT_FALSE(sink.contains(2.01, 2));
++
++    // every key masked
++    EXPECT_TRUE(lse_error_bounds{}.contains(-kInf, -kInf));
++    EXPECT_FALSE(lse_error_bounds{}.contains(0, -kInf));
++}
++
+ #if CK_TILE_FMHA_FWD_APPENDKV_API
+ 
+ class AppendKV : public TestWithParam<std::tuple<std::tuple<int, int>,
+diff --git a/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd_codegen.py b/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd_codegen.py
+index 6acaee6f5649..27dd2660ed04 100644
+--- a/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd_codegen.py
++++ b/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd_codegen.py
+@@ -4003,13 +4003,17 @@ class SplitKVDecodeDispatch(unittest.TestCase):
+             ),
+         )
+         self.assertEqual(
+-            sum(k.F_pipeline.tag == "qr_tdm_decode_pagedkv" for k in kernels), 4
++            sum(k.F_pipeline.tag == "qr_tdm_decode_pagedkv" for k in kernels), 8
+         )
+         for kernel in pingpong:
+             self.assertEqual(kernel.F_tile.F_pipeline_tag, kernel.F_pipeline.tag)
+-            self.assertEqual(
+-                (kernel.F_hdim, kernel.F_mode, kernel.F_tile.F_bm0), (128, "batch", 16)
++            # fp8bf16 also decodes d64 (muse); fp16 / bf16 d128 only
++            self.assertIn(
++                kernel.F_hdim,
++                (64, 128) if kernel.F_dtype == "fp8bf16" else (128,),
++                kernel.filename,
+             )
++            self.assertEqual((kernel.F_mode, kernel.F_tile.F_bm0), ("batch", 16))
+             self.assertEqual(
+                 (
+                     kernel.F_pipeline.F_sink,
+@@ -4041,7 +4045,12 @@ class SplitKVDecodeDispatch(unittest.TestCase):
+             first_b64 = min(i for i, tag, bm0 in d128 if tag == "qr_tdm" and bm0 == 64)
+             self.assertLess(last_pingpong, first_b64, dtype)
+         self.assertFalse(
+-            [k for k in kernels if k.F_hdim != 128 and k.F_tile.F_bm0 == 16]
++            [
++                k
++                for k in kernels
++                if k.F_tile.F_bm0 == 16
++                and k.F_hdim not in ((64, 128) if k.F_dtype == "fp8bf16" else (128,))
++            ]
+         )
+         for receipt in (2, 100, 200, 600):
+             self.assertFalse(
