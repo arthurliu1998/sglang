@@ -644,6 +644,8 @@ class ForwardMetadata:
     prefill_seqlen_k: Optional[torch.Tensor] = None
     # (capturing, seq_lens + max_q_len) for target-verify attention
     verify_seqused_k: Optional[tuple] = None
+    # (capturing, the same lengths in int32) for the CK 5D verify
+    ck_verify_seqlen_k: Optional[tuple] = None
     # ASM context-chunk prefill: KV slots to gather and cu_seqlens_k, computed
     # once per batch by AiterAttnBackend._asm_context_prefill_indices.
     asm_ctx_ready: bool = False
@@ -1108,6 +1110,17 @@ class AiterAttnBackend(AttentionBackend):
             and self.topk == 1
             and get_bool_env_var("SGLANG_AITER_UNIFIED_VERIFY", "1")
         )
+        # The 5D pool's target verify on the CK op (_ck_verify_5d). Its split counters must start at 0 and
+        # outlive every captured graph, so they are allocated outside capture (init_cuda_graph_state, or the
+        # first eager call) and a replaced buffer is kept; num_splits is fixed per (bs, page-table width, window).
+        self.ck_verify_5d = (
+            self._use_unified_verify
+            and self.kv_cache_is_vectorized_5d
+            and envs.SGLANG_ROCM_CK_VERIFY_5D.get()
+        )
+        self._ck_split_counters = None
+        self._ck_retired_counters = []
+        self._ck_num_splits = {}
         # Draft-extend only (prefill/target verify keep their kernels). Read the
         # eagle topk from the spec config: the registry builds this backend with the
         # default topk=1, so self.topk is 1 even when the server runs topk > 1.
@@ -3949,6 +3962,8 @@ class AiterAttnBackend(AttentionBackend):
         max_num_tokens: int,
         kv_indices_buf: Optional[torch.Tensor] = None,
     ):
+        if self.ck_verify_5d:
+            self._ck_new_split_counters(max_bs * self.num_head * 16, self.device)
         # PR #20978 pads max_bs beyond pool_size for higher cuda-graph
         # coverage. Reallocate indptr buffers so they fit the padded max_bs.
         # See: https://github.com/sgl-project/sglang/pull/20978
@@ -4963,6 +4978,100 @@ class AiterAttnBackend(AttentionBackend):
                 "different attention backend."
             )
 
+    def _ck_new_split_counters(self, n, device):
+        # A captured graph holds the old buffer's address: keep it alive.
+        if self._ck_split_counters is not None:
+            self._ck_retired_counters.append(self._ck_split_counters)
+        self._ck_split_counters = torch.zeros(n, dtype=torch.int32, device=device)
+        return self._ck_split_counters
+
+    def _ck_verify_5d(
+        self,
+        q,
+        k_cache,
+        v_cache,
+        o,
+        layer,
+        forward_batch,
+        page_table,
+        max_kv_len,
+        window_left,
+        k_descale,
+        v_descale,
+        sinks,
+    ):
+        """Target verify on the 5D pool through the CK split-KV op: bf16 Q quantized per row in the kernel, FP8
+        K / V with per-tensor descales, bottom-right causal within window_left (-1: none). Raises on any other
+        shape: unified_attention cannot read the 5D pool."""
+        hq, hkv, d = layer.tp_q_head_num, layer.tp_k_head_num, layer.qk_head_dim
+        md = self.forward_metadata
+        sq = md.max_q_len
+        if not (
+            d == layer.v_head_dim == 64
+            and self.page_size == 64
+            and k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
+            and q.dtype == torch.bfloat16
+            and o.is_contiguous()
+            and torch.is_tensor(k_descale)
+            and torch.is_tensor(v_descale)
+            and sinks is None
+            and not layer.logit_cap
+            and not layer.is_cross_attention
+            and hkv < hq
+            and hq % hkv == 0
+            and 1 <= sq <= 16
+            and q.shape[0] == page_table.shape[0] * sq
+        ):
+            raise NotImplementedError(
+                "SGLANG_ROCM_CK_VERIFY_5D: unsupported target verify (head_dim %d/%d, page %d, KV %s, Q %s, "
+                "sinks %s, logit_cap %s, cross %s, heads %d/%d, q_len %d, tokens %d, rows %d)"
+                % (d, layer.v_head_dim, self.page_size, k_cache.dtype, q.dtype, sinks is not None,
+                   layer.logit_cap, layer.is_cross_attention, hq, hkv, sq, q.shape[0], page_table.shape[0])
+            )
+        import ck_verify5d
+
+        bs = q.shape[0] // sq
+        cap = torch.cuda.is_current_stream_capturing()
+        hit = md.ck_verify_seqlen_k
+        if hit is None or hit[0] != cap:
+            lens = md.verify_seqlen_k_i32
+            if lens is None:
+                lens = (forward_batch.seq_lens[:bs] + sq).to(torch.int32)
+            hit = md.ck_verify_seqlen_k = (cap, lens)
+        key = (bs, max_kv_len, window_left)
+        ns = self._ck_num_splits.get(key)
+        if ns is None:
+            ns = self._ck_num_splits[key] = ck_verify5d.num_splits_for(
+                bs, hq, hkv, sq, d, max_kv_len, window_left=window_left
+            )
+        counters = self._ck_split_counters
+        if counters is None or counters.numel() < bs * hq * 16:
+            if cap:
+                raise RuntimeError(
+                    "CK 5D verify: split counters for bs %d not allocated before capture" % bs
+                )
+            counters = self._ck_new_split_counters(bs * hq * 16, q.device)
+        lse_acc = torch.empty((bs, hq, ns, sq), dtype=torch.float32, device=q.device)
+        o_acc = torch.empty((bs, hq, ns, sq, d), dtype=torch.float32, device=q.device)
+        ck_verify5d.ck_verify5d(
+            q.reshape(-1, hq, d).contiguous(),
+            k_cache,
+            v_cache,
+            page_table,
+            hit[1],
+            k_descale.reshape(1),
+            v_descale.reshape(1),
+            o.view(-1, hq, d),
+            lse_acc,
+            o_acc,
+            counters,
+            scale=layer.scaling,
+            window_left=window_left,
+            causal=True,
+            max_seqlen_k=max_kv_len,
+            num_splits=ns,
+        )
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -5437,6 +5546,23 @@ class AiterAttnBackend(AttentionBackend):
                         window_size = (layer.sliding_window_size - 1, 0)
                         if self.forward_metadata.swa_page_table is not None:
                             page_table = self.forward_metadata.swa_page_table
+
+                    if self.ck_verify_5d:
+                        self._ck_verify_5d(
+                            q,
+                            k_cache,
+                            v_cache,
+                            o,
+                            layer,
+                            forward_batch,
+                            page_table,
+                            batch_max_kv_len,
+                            window_size[0],
+                            k_descale,
+                            v_descale,
+                            sinks,
+                        )
+                        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
                     q_unified = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
                     k_unified = k_cache.view(
