@@ -60,14 +60,16 @@ float fmha_fwd_splitkv_(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a
 float fmha_fwd_splitkv(fmha_fwd_splitkv_traits t, fmha_fwd_splitkv_args a, const ck_tile::stream_config& s) {
     float r = -1;
 
-    // the vectorized pages (sglang's 5D shuffle): the fp8bf16 d64 / d128 batch-mode instances only, one 64-token page per
-    // tile, lengths from seqlen_k_ptr, and one page / head offset for K and V
+    // the vectorized pages (sglang's 5D shuffle): the fp8bf16 d64 / d128 and the unscaled bf16 d64 batch-mode instances
+    // only, one 64-token page per tile, lengths from seqlen_k_ptr, and one page / head offset for K and V
     if(t.kv_memory_layout != ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::LINEAR_LAYOUT &&
-       !(t.data_type == "fp8bf16" && (t.hdim_q == 64 || t.hdim_q == 128) && t.hdim_v == t.hdim_q &&
+       !(((t.data_type == "fp8bf16" && (t.hdim_q == 64 || t.hdim_q == 128) &&
+           (t.qscale_type == quant_scale_enum::pertensor ||
+            t.qscale_type == quant_scale_enum::dynamic_q)) ||
+          (t.data_type == "bf16" && t.hdim_q == 64 && t.qscale_type == quant_scale_enum::no_scale)) &&
+         t.hdim_v == t.hdim_q &&
          !t.is_group_mode &&
          !t.has_sink &&
-         (t.qscale_type == quant_scale_enum::pertensor ||
-          t.qscale_type == quant_scale_enum::dynamic_q) &&
          a.block_table_ptr != nullptr && !a.is_gappy && a.seqlen_k_ptr != nullptr &&
          a.page_block_size == 64 && a.batch_stride_k == a.batch_stride_v &&
          a.nhead_stride_k == a.nhead_stride_v))
@@ -90,7 +92,57 @@ float fmha_fwd_splitkv(fmha_fwd_splitkv_traits t, fmha_fwd_splitkv_args a, const
     [[maybe_unused]] const std::string device_name = ck_tile::get_device_name();
 
     if(device_name.compare(0, 6, "gfx125") == 0) {
-        if(t.data_type.compare("fp8bf16") == 0) {
+        if(t.data_type.compare("bf16") == 0) {
+            if(t.hdim_q <= 64 && t.hdim_v <= 64) {
+                if((t.is_group_mode == false) && (t.is_v_rowmajor == true) && (t.has_logits_soft_cap == false) && (t.mask_type == mask_enum::no_mask) && (t.bias_type == bias_enum::no_bias) && (t.do_fp8_static_quant == false) && (t.qscale_type == quant_scale_enum::no_scale) && (t.kv_memory_layout == ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::VECTORIZED_LAYOUT) &&
+                        ((a.block_table_ptr != nullptr) == true) && (64 <= a.page_block_size && a.page_block_size % 64 == 0) && (t.has_sink == false) && (true /*a.seqlen_q % 16 != 0*/) && (true/*fall back to largest tile*/) && (true /*a.seqlen_k_ptr != nullptr || a.seqlen_k % 64 != 0*/) && (a.hdim_q % 64 == 0) && (a.hdim_v % 64 == 0) && (true)) {
+                    using traits_ = fmha_fwd_splitkv_traits_<64, FmhaFwdBf16, false, 16, 64, 64, 64, 64, 64, true, ck_tile::BlockFmhaPipelineEnum::QRKSVS_TDM_DECODE_PAGEDKV, false, ck_tile::SimplifiedGenericAttentionMask<false>, ck_tile::BlockAttentionBiasEnum::NO_BIAS, true, false, true,false, true, true, false, false, -1, ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE, ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::VECTORIZED_LAYOUT>;
+
+                    // get combine kernel tile sizes
+                    using OaccDataType = typename FmhaFwdTypeConfig<FmhaFwdBf16>::OaccDataType;
+                    constexpr ck_tile::index_t kM0 = ck_tile::BlockFmhaSplitKVCombinePipelineTileSizes<OaccDataType, 32>::kM0;
+
+                    // make sure we can reuse the padding flags in combine kernels
+                    static_assert(16 % kM0 == 0);
+                    static_assert(64 % 32 == 0);
+
+                    if (t.has_lse) {
+                        using traits2_ = fmha_fwd_splitkv_combine_traits_<64, FmhaFwdBf16, false, 32, true, false, true, false>;
+
+                        return fmha_fwd_splitkv_<traits_, traits2_, ck_tile::gfx125_t>(s, a);
+                    } else {
+                        using traits2_ = fmha_fwd_splitkv_combine_traits_<64, FmhaFwdBf16, false, 32, false, false, true, false>;
+
+                        return fmha_fwd_splitkv_<traits_, traits2_, ck_tile::gfx125_t>(s, a);
+                    }
+                }
+                else if((t.is_group_mode == false) && (t.is_v_rowmajor == true) && (t.has_logits_soft_cap == false) && (t.mask_type != mask_enum::no_mask) && (t.bias_type == bias_enum::no_bias) && (t.do_fp8_static_quant == false) && (t.qscale_type == quant_scale_enum::no_scale) && (t.kv_memory_layout == ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::VECTORIZED_LAYOUT) &&
+                        ((a.block_table_ptr != nullptr) == true) && (64 <= a.page_block_size && a.page_block_size % 64 == 0) && (t.has_sink == false) && (true /*a.seqlen_q % 16 != 0*/) && (true/*fall back to largest tile*/) && (true /*a.seqlen_k_ptr != nullptr || a.seqlen_k % 64 != 0*/) && (a.hdim_q % 64 == 0) && (a.hdim_v % 64 == 0) && (true)) {
+                    using traits_ = fmha_fwd_splitkv_traits_<64, FmhaFwdBf16, false, 16, 64, 64, 64, 64, 64, true, ck_tile::BlockFmhaPipelineEnum::QRKSVS_TDM_DECODE_PAGEDKV, false, ck_tile::SimplifiedGenericAttentionMask<true>, ck_tile::BlockAttentionBiasEnum::NO_BIAS, true, false, true,false, true, true, false, false, -1, ck_tile::BlockAttentionQuantScaleEnum::NO_SCALE, ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::VECTORIZED_LAYOUT>;
+
+                    // get combine kernel tile sizes
+                    using OaccDataType = typename FmhaFwdTypeConfig<FmhaFwdBf16>::OaccDataType;
+                    constexpr ck_tile::index_t kM0 = ck_tile::BlockFmhaSplitKVCombinePipelineTileSizes<OaccDataType, 32>::kM0;
+
+                    // make sure we can reuse the padding flags in combine kernels
+                    static_assert(16 % kM0 == 0);
+                    static_assert(64 % 32 == 0);
+
+                    if (t.has_lse) {
+                        using traits2_ = fmha_fwd_splitkv_combine_traits_<64, FmhaFwdBf16, false, 32, true, false, true, false>;
+
+                        return fmha_fwd_splitkv_<traits_, traits2_, ck_tile::gfx125_t>(s, a);
+                    } else {
+                        using traits2_ = fmha_fwd_splitkv_combine_traits_<64, FmhaFwdBf16, false, 32, false, false, true, false>;
+
+                        return fmha_fwd_splitkv_<traits_, traits2_, ck_tile::gfx125_t>(s, a);
+                    }
+                }
+
+            }
+
+        }
+        else if(t.data_type.compare("fp8bf16") == 0) {
             if(t.hdim_q <= 64 && t.hdim_v <= 64) {
                 if((t.is_group_mode == false) && (t.is_v_rowmajor == true) && (t.has_logits_soft_cap == false) && (t.mask_type == mask_enum::no_mask) && (t.bias_type == bias_enum::no_bias) && (t.do_fp8_static_quant == false) && (t.qscale_type == quant_scale_enum::dynamic_q) && (t.kv_memory_layout == ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::VECTORIZED_LAYOUT) &&
                         ((a.block_table_ptr != nullptr) == true) && (64 <= a.page_block_size && a.page_block_size % 64 == 0) && (t.has_sink == false) && (true /*a.seqlen_q % 16 != 0*/) && (true/*fall back to largest tile*/) && (true /*a.seqlen_k_ptr != nullptr || a.seqlen_k % 64 != 0*/) && (a.hdim_q % 64 == 0) && (a.hdim_v % 64 == 0) && (true)) {

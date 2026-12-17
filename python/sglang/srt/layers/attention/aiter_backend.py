@@ -5000,20 +5000,21 @@ class AiterAttnBackend(AttentionBackend):
         v_descale,
         sinks,
     ):
-        """Target verify on the 5D pool through the CK split-KV op: bf16 Q quantized per row in the kernel, FP8
-        K / V with per-tensor descales, bottom-right causal within window_left (-1: none). Raises on any other
-        shape: unified_attention cannot read the 5D pool."""
+        """Target verify on the 5D pool through the CK split-KV op: bf16 Q; FP8 K / V with per-tensor descales
+        (Q quantized per row in the kernel) or BF16 K / V; bottom-right causal within window_left (-1: none).
+        Raises on any other shape: unified_attention cannot read the 5D pool."""
         hq, hkv, d = layer.tp_q_head_num, layer.tp_k_head_num, layer.qk_head_dim
         md = self.forward_metadata
         sq = md.max_q_len
+        fp8_kv = k_cache.dtype == torch.float8_e4m3fn
         if not (
             d == layer.v_head_dim == 64
             and self.page_size == 64
-            and k_cache.dtype == v_cache.dtype == torch.float8_e4m3fn
+            and k_cache.dtype == v_cache.dtype
+            and k_cache.dtype in (torch.float8_e4m3fn, torch.bfloat16)
             and q.dtype == torch.bfloat16
             and o.is_contiguous()
-            and torch.is_tensor(k_descale)
-            and torch.is_tensor(v_descale)
+            and (not fp8_kv or (torch.is_tensor(k_descale) and torch.is_tensor(v_descale)))
             and sinks is None
             and not layer.logit_cap
             and not layer.is_cross_attention
@@ -5059,8 +5060,8 @@ class AiterAttnBackend(AttentionBackend):
             v_cache,
             page_table,
             hit[1],
-            k_descale.reshape(1),
-            v_descale.reshape(1),
+            k_descale.reshape(1) if fp8_kv else None,
+            v_descale.reshape(1) if fp8_kv else None,
             o.view(-1, hq, d),
             lse_acc,
             o_acc,

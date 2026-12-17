@@ -2691,7 +2691,7 @@ class Envs:
     SGLANG_ROCM_MUSE_VERIFY_SWA_GQA = EnvBool(True)
     SGLANG_ROCM_MUSE_VERIFY_FULL_V2 = EnvBool(True)
     SGLANG_ROCM_MUSE_VERIFY_FULL_GQA = EnvBool(True)
-    # Target verify on the vectorized 5D KV pool (page 64, FP8, head_dim 64) through the CK split-KV op
+    # Target verify on the vectorized 5D KV pool (page 64, FP8 or BF16, head_dim 64) through the CK split-KV op
     # (ck_verify5d, importable from PYTHONPATH); =0 keeps unified_attention, which cannot read the 5D pool.
     SGLANG_ROCM_CK_VERIFY_5D = EnvBool(False)
     # Triton extend: DFlash draft block (8 x 8 heads, 1 KV head, HD128) split-KV.

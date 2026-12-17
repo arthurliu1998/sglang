@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-// TARGET_VERIFY attention on gfx1250 through CK Tile's split-KV decode: d64, fp8 e4m3 K / V in
-// sglang's vectorized_5d pool (page 64, X = 16), bf16 Q that the kernel quantizes per row (dynq),
-// per-tensor K / V descales, bf16 O. Q and O are bshd: (batch * seqlen_q, nhead_q, 64).
+// TARGET_VERIFY attention on gfx1250 through CK Tile's split-KV decode: d64 K / V in sglang's
+// vectorized_5d pool (page 64), bf16 Q and O; Q and O are bshd: (batch * seqlen_q, nhead_q, 64).
+// - ck_verify5d: fp8 e4m3 K / V (X = 16) with per-tensor descales, Q quantized per row by the
+//   kernel (dynq);
+// - ck_verify5d_bf16: bf16 K / V (X = 8), no scales.
 //
 // The CK example's split-KV api (fmha_fwd_splitkv) picks the instance and launches the split
 // kernel, plus the combine kernel when the splits do not combine in their workgroup clusters.
-// The arguments are fmha_fwd_runner.hpp's for -mode=0 -kv_layout=vectorized -qscale=dynq
-// -page_block_size=64 -iperm=0 -operm=0 -lse=0.
+// The arguments are fmha_fwd_runner.hpp's for -mode=0 -kv_layout=vectorized -page_block_size=64
+// -iperm=0 -operm=0 -lse=0, with -prec=fp8bf16 -qscale=dynq or -prec=bf16 -qscale=n.
 //
 // One file, two roles: ck_verify5d.py compiles it as the module's wrapper, and as one unit per
 // CK generated source, with CK_VERIFY5D_SOURCE naming that source.
@@ -29,25 +31,21 @@ namespace {
 
 constexpr int64_t kHeadDim = 64;
 constexpr int64_t kPage = 64;  // a vectorized page is one tile of 64 keys
-constexpr int64_t kVecX = 16;  // fp8 elements of a 16-byte vector of the 5D layout
 // query tokens the decode tile merges with the q heads of a kv head (bm0 of the instance)
 constexpr int64_t kMaxSeqLenQ = 16;
 constexpr int64_t kMaxSplits = 128;
 constexpr DLDataType kFp8E4M3 = {kDLFloat8_e4m3fn, 8, 1};
+constexpr DLDataType kBf16 = {kDLBfloat, 16, 1};
 
-}  // namespace
-
-// Writes out. lse_acc / o_acc are the split workspace (batch, nhead_q, >= num_splits, seqlen_q
-// [, 64]); split_counters holds batch * nhead_q * 16 int32, zero before the first call (every
-// launch leaves them zero; calls that share them must not overlap). No host sync, no allocation.
-void ck_verify5d(
+// K / V fp8 e4m3 with the descales k_descale / v_descale, or bf16 when those are null
+void run_decode(
     tvm::ffi::TensorView q,
     tvm::ffi::TensorView k_cache,
     tvm::ffi::TensorView v_cache,
     tvm::ffi::TensorView block_table,
     tvm::ffi::TensorView seqlens_k,
-    tvm::ffi::TensorView k_descale,
-    tvm::ffi::TensorView v_descale,
+    const tvm::ffi::TensorView* k_descale,
+    const tvm::ffi::TensorView* v_descale,
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView lse_acc,
     tvm::ffi::TensorView o_acc,
@@ -58,6 +56,7 @@ void ck_verify5d(
     int64_t max_seqlen_k,
     int64_t num_splits) {
   using namespace host;
+  const bool fp8 = k_descale != nullptr;
 
   auto B = SymbolicSize{"batch"};
   auto T = SymbolicSize{"batch * seqlen_q"};
@@ -74,20 +73,24 @@ void ck_verify5d(
 
   TensorMatcher({T, Hq, kHeadDim}).with_dtype<bf16_t>().with_device(device).verify(q);
   TensorMatcher({T, Hq, kHeadDim}).with_dtype<bf16_t>().with_device(device).verify(out);
-  TensorMatcher({P, Hkv, kHeadDim / kVecX, kPage, kVecX})
-      .with_strides({PageStride, kPage * kHeadDim, kPage * kVecX, kVecX, 1})
-      .with_dtype(kFp8E4M3)
+  // elements of a 16-byte vector of the 5D layout
+  const int64_t vec_x = fp8 ? 16 : 8;
+  TensorMatcher({P, Hkv, kHeadDim / vec_x, kPage, vec_x})
+      .with_strides({PageStride, kPage * kHeadDim, kPage * vec_x, vec_x, 1})
+      .with_dtype(fp8 ? kFp8E4M3 : kBf16)
       .with_device(device)
       .verify(k_cache);
-  TensorMatcher({P, Hkv, kPage / kVecX, kHeadDim, kVecX})
-      .with_strides({PageStride, kPage * kHeadDim, kHeadDim * kVecX, kVecX, 1})
-      .with_dtype(kFp8E4M3)
+  TensorMatcher({P, Hkv, kPage / vec_x, kHeadDim, vec_x})
+      .with_strides({PageStride, kPage * kHeadDim, kHeadDim * vec_x, vec_x, 1})
+      .with_dtype(fp8 ? kFp8E4M3 : kBf16)
       .with_device(device)
       .verify(v_cache);
   TensorMatcher({B, W}).with_strides({TableStride, 1}).with_dtype<int32_t>().with_device(device).verify(block_table);
   TensorMatcher({B}).with_dtype<int32_t>().with_device(device).verify(seqlens_k);
-  TensorMatcher({1}).with_dtype<float>().with_device(device).verify(k_descale);
-  TensorMatcher({1}).with_dtype<float>().with_device(device).verify(v_descale);
+  if (fp8) {
+    TensorMatcher({1}).with_dtype<float>().with_device(device).verify(*k_descale);
+    TensorMatcher({1}).with_dtype<float>().with_device(device).verify(*v_descale);
+  }
 
   const int64_t batch = B.unwrap();
   const int64_t tokens = T.unwrap();
@@ -120,7 +123,7 @@ void ck_verify5d(
   fmha_fwd_splitkv_traits traits{};
   traits.hdim_q = kHeadDim;
   traits.hdim_v = kHeadDim;
-  traits.data_type = "fp8bf16";
+  traits.data_type = fp8 ? "fp8bf16" : "bf16";
   traits.is_group_mode = false;
   traits.is_v_rowmajor = true;
   traits.has_logits_soft_cap = false;
@@ -129,7 +132,7 @@ void ck_verify5d(
   traits.has_lse = false;
   traits.do_fp8_static_quant = false;
   traits.has_sink = false;
-  traits.qscale_type = quant_scale_enum::dynamic_q;
+  traits.qscale_type = fp8 ? quant_scale_enum::dynamic_q : quant_scale_enum::no_scale;
   traits.kv_memory_layout = ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::VECTORIZED_LAYOUT;
 
   // strides in elements, as the runner sets them (index_t)
@@ -200,13 +203,61 @@ void ck_verify5d(
   args.sink_size = 0;
   args.mask_type = static_cast<ck_tile::index_t>(traits.mask_type);
   args.q_descale_ptr = nullptr;
-  args.k_descale_ptr = k_descale.data_ptr();
-  args.v_descale_ptr = v_descale.data_ptr();
+  args.k_descale_ptr = fp8 ? k_descale->data_ptr() : nullptr;
+  args.v_descale_ptr = fp8 ? v_descale->data_ptr() : nullptr;
   args.split_counters_ptr = split_counters.data_ptr();
 
   const auto stream = LaunchKernel::resolve_device(q.device());
   CHECK_HOST(fmha_fwd_splitkv(traits, args, ck_tile::stream_config{stream}) >= 0.f)
       << "no CK split-KV instance for these arguments";
+}
+
+}  // namespace
+
+// Writes out. lse_acc / o_acc are the split workspace (batch, nhead_q, >= num_splits, seqlen_q
+// [, 64]); split_counters holds batch * nhead_q * 16 int32, zero before the first call (every
+// launch leaves them zero; calls that share them must not overlap). No host sync, no allocation.
+void ck_verify5d(
+    tvm::ffi::TensorView q,
+    tvm::ffi::TensorView k_cache,
+    tvm::ffi::TensorView v_cache,
+    tvm::ffi::TensorView block_table,
+    tvm::ffi::TensorView seqlens_k,
+    tvm::ffi::TensorView k_descale,
+    tvm::ffi::TensorView v_descale,
+    tvm::ffi::TensorView out,
+    tvm::ffi::TensorView lse_acc,
+    tvm::ffi::TensorView o_acc,
+    tvm::ffi::TensorView split_counters,
+    double scale,
+    int64_t window_left,
+    bool causal,
+    int64_t max_seqlen_k,
+    int64_t num_splits) {
+  run_decode(
+      q, k_cache, v_cache, block_table, seqlens_k, &k_descale, &v_descale, out, lse_acc, o_acc, split_counters,
+      scale, window_left, causal, max_seqlen_k, num_splits);
+}
+
+// ck_verify5d for bf16 K / V: the same arguments less the descales
+void ck_verify5d_bf16(
+    tvm::ffi::TensorView q,
+    tvm::ffi::TensorView k_cache,
+    tvm::ffi::TensorView v_cache,
+    tvm::ffi::TensorView block_table,
+    tvm::ffi::TensorView seqlens_k,
+    tvm::ffi::TensorView out,
+    tvm::ffi::TensorView lse_acc,
+    tvm::ffi::TensorView o_acc,
+    tvm::ffi::TensorView split_counters,
+    double scale,
+    int64_t window_left,
+    bool causal,
+    int64_t max_seqlen_k,
+    int64_t num_splits) {
+  run_decode(
+      q, k_cache, v_cache, block_table, seqlens_k, nullptr, nullptr, out, lse_acc, o_acc, split_counters, scale,
+      window_left, causal, max_seqlen_k, num_splits);
 }
 
 // Workgroups a cluster holds on the current device (ck_tile::get_max_cluster_size), for the

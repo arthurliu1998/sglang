@@ -92,19 +92,17 @@ struct BlockFmhaSplitKVClusterCombine
                                        index_t hdim_v,
                                        const Queries& queries = {})
     {
-        const auto sync = [&]() {
-            if(num_splits > 1)
-                cluster_sync_memory();
-            else
-            {
-                // one split (with an LSE output): the rows were stored by the other waves of this
-                // workgroup
-                buffer_store_fence(0);
-                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
-                __builtin_amdgcn_s_barrier();
-                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
-            }
-        };
+        if(num_splits > 1)
+            cluster_sync_memory();
+        else
+        {
+            // one split (with an LSE output): the rows were stored by the other waves of this
+            // workgroup
+            buffer_store_fence(0);
+            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+            __builtin_amdgcn_s_barrier();
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+        }
         // the splits padded to a power of two, so that a thread's loads are a constant count
         const auto combine = [&](auto n) {
             constexpr index_t kParts = decltype(n)::value;
@@ -118,8 +116,7 @@ struct BlockFmhaSplitKVClusterCombine
                                                      num_splits,
                                                      num_group_rows,
                                                      hdim_v,
-                                                     queries,
-                                                     sync);
+                                                     queries);
         };
         if(num_splits <= 2)
             combine(number<2>{});
@@ -153,18 +150,9 @@ struct BlockFmhaSplitKVClusterCombine
         const index_t count       = group_splits;
         const index_t i_local     = i_split % count;
         const index_t i_first     = i_split - i_local;
-        CombineRows<kShares, kShares, false, false>(parts,
-                                                    out,
-                                                    i_m0,
-                                                    i_first,
-                                                    1,
-                                                    count,
-                                                    i_local,
-                                                    count,
-                                                    num_group_rows,
-                                                    hdim_v,
-                                                    queries,
-                                                    [] { cluster_sync_memory(); });
+        cluster_sync_memory();
+        CombineRows<kShares, kShares, false, false>(
+            parts, out, i_m0, i_first, 1, count, i_local, count, num_group_rows, hdim_v, queries);
 
         // The last cluster reads the rows at device scope (SCOPE_DEV) with no release / acquire
         // around the count (their global_wb / global_inv cost more than the combine). That holds
@@ -204,8 +192,7 @@ struct BlockFmhaSplitKVClusterCombine
                                                      count,
                                                      num_group_rows,
                                                      hdim_v,
-                                                     queries,
-                                                     [] {});
+                                                     queries);
         };
         if(clusters <= 2)
             combine(number<2>{});
@@ -225,9 +212,7 @@ struct BlockFmhaSplitKVClusterCombine
     // partials are of the output's type, in the leading bytes of the workspace's rows.
     // kDeviceScope: the partials were stored at device scope by other clusters.
     // kToOutput: into the final output, else into slot i_first at device scope.
-    // sync: run by every thread between the offsets and the loads, the barrier that makes the
-    // partials visible (the offsets go under its wait for this workgroup's stores).
-    template <index_t kParts, index_t kShares, bool kDeviceScope, bool kToOutput, typename Sync>
+    template <index_t kParts, index_t kShares, bool kDeviceScope, bool kToOutput>
     CK_TILE_DEVICE static void CombineRows(const Partials& parts,
                                            const Output& out,
                                            index_t i_m0,
@@ -238,8 +223,7 @@ struct BlockFmhaSplitKVClusterCombine
                                            index_t num_shares,
                                            index_t num_group_rows,
                                            index_t hdim_v,
-                                           const Queries& queries,
-                                           const Sync& sync)
+                                           const Queries& queries)
     {
         constexpr index_t kDims    = kDimsPerThread;
         constexpr index_t kThreads = kThreadsPerRow;
@@ -267,7 +251,8 @@ struct BlockFmhaSplitKVClusterCombine
         const index_t row_end  = min(row0 + rows_per, num_rows);
         const index_t i_slot   = get_thread_id() / kThreads;
         const index_t i_d      = (get_thread_id() % kThreads) * kDims;
-        const bool idle        = i_d >= hdim_v || row0 + i_slot >= row_end;
+        if(i_d >= hdim_v || row0 + i_slot >= row_end)
+            return;
         // the offset of row i_row of the head group, in elements
         const auto row_at = [&](auto i_row, index_t row_stride, [[maybe_unused]] auto seq_stride) {
             if constexpr(kMergedQueries)
@@ -301,14 +286,9 @@ struct BlockFmhaSplitKVClusterCombine
                     (i_s * o_step + row_at(i_row, parts.row_stride_o, parts.seq_stride_o)) *
                         kOaccBytes +
                     i_d * sizeof(FinalODataType);
-                // here, ahead of sync: the compiler would sink them past it into the loads' branch
-                asm volatile("" : "+v"(lse_at[j][s]), "+v"(o_at[j][s]));
             });
         });
         __builtin_amdgcn_sched_barrier(0);
-        sync();
-        if(idle)
-            return;
         static_for<0, kRows, 1>{}([&](auto j) {
             static_for<0, kParts, 1>{}([&](auto s) {
                 if constexpr(kDeviceScope)

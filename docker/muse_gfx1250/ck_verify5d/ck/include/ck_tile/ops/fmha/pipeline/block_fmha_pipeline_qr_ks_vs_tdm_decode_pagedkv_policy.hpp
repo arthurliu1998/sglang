@@ -445,12 +445,16 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKVPolicy
                                            typename Shape::Gemm1WarpTile>,
                              Problem::kBlockSize / get_warp_size()>;
         using WarpGemm = typename remove_cvref_t<decltype(GetPVBlockGemm<Problem>())>::WarpGemm;
+        // A wave group a warp takes the default scheduler: its operands run over (M, K) and
+        // (N, K), which the KMN loop reads in that order only with one K iteration.
+        constexpr auto kLoopOrder =
+            Shape::kK1 == WarpGemm::kK ? GemmLoopOrder::KMN : GemmLoopOrder::MNK;
         using BlockGemmPolicy = BlockGemmARegBRegCRegV2CustomPolicy<typename Problem::PDataType,
                                                                     typename Problem::VDataType,
                                                                     typename Problem::OaccDataType,
                                                                     BlockWarps,
                                                                     WarpGemm,
-                                                                    GemmLoopOrder::KMN>;
+                                                                    kLoopOrder>;
         return BlockGemmARegBRegCRegV2<GemmProblem, BlockGemmPolicy>{};
     }
 
@@ -637,8 +641,6 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKVPolicy
             max(kSAlignment, kRegionAlignment));
         static constexpr index_t kArenaBytes =
             integer_least_multiple(kSOffset + kSBytes, kArenaAlignment);
-        // a CU has 320 KiB of LDS: two workgroups of the arena reside on it
-        static_assert(2 * kArenaBytes <= 320 * 1024);
     };
 
     template <typename Problem>

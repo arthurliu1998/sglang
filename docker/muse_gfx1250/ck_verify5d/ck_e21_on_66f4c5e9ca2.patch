@@ -1,5 +1,5 @@
 diff --git a/projects/composablekernel/example/ck_tile/01_fmha/codegen/ops/fmha_fwd_splitkv.py b/projects/composablekernel/example/ck_tile/01_fmha/codegen/ops/fmha_fwd_splitkv.py
-index cf17574ef2e4..4825ad1f8867 100644
+index cf17574ef2e4..d9e90f1d076d 100644
 --- a/projects/composablekernel/example/ck_tile/01_fmha/codegen/ops/fmha_fwd_splitkv.py
 +++ b/projects/composablekernel/example/ck_tile/01_fmha/codegen/ops/fmha_fwd_splitkv.py
 @@ -97,7 +97,7 @@ using fmha_variant_{F_idx} = ck_tile::ComposedAttention<{F_logits} * ck_tile::LO
@@ -105,22 +105,52 @@ index cf17574ef2e4..4825ad1f8867 100644
                                      (a.nhead_k == a.nhead_q && merged_::fmha_kernel::kClusterCombine)))
              return merged_::cluster_splits(a);
      }}
-@@ -456,10 +469,11 @@ float fmha_fwd_splitkv_(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a
+@@ -456,13 +469,16 @@ float fmha_fwd_splitkv_(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a
  float fmha_fwd_splitkv(fmha_fwd_splitkv_traits t, fmha_fwd_splitkv_args a, const ck_tile::stream_config& s) {{
      float r = -1;
  
 -    // the vectorized pages (sglang's 5D shuffle): the fp8bf16 d128 batch-mode instances only, one 64-token page per tile,
 -    // lengths from seqlen_k_ptr, and one page / head offset for K and V
-+    // the vectorized pages (sglang's 5D shuffle): the fp8bf16 d64 / d128 batch-mode instances only, one 64-token page per
-+    // tile, lengths from seqlen_k_ptr, and one page / head offset for K and V
++    // the vectorized pages (sglang's 5D shuffle): the fp8bf16 d64 / d128 and the unscaled bf16 d64 batch-mode instances
++    // only, one 64-token page per tile, lengths from seqlen_k_ptr, and one page / head offset for K and V
      if(t.kv_memory_layout != ck_tile::BlockAttentionKVCacheMemoryLayoutEnum::LINEAR_LAYOUT &&
 -       !(t.data_type == "fp8bf16" && t.hdim_q == 128 && t.hdim_v == 128 && !t.is_group_mode &&
-+       !(t.data_type == "fp8bf16" && (t.hdim_q == 64 || t.hdim_q == 128) && t.hdim_v == t.hdim_q &&
++       !(((t.data_type == "fp8bf16" && (t.hdim_q == 64 || t.hdim_q == 128) &&
++           (t.qscale_type == quant_scale_enum::pertensor ||
++            t.qscale_type == quant_scale_enum::dynamic_q)) ||
++          (t.data_type == "bf16" && t.hdim_q == 64 && t.qscale_type == quant_scale_enum::no_scale)) &&
++         t.hdim_v == t.hdim_q &&
 +         !t.is_group_mode &&
           !t.has_sink &&
-          (t.qscale_type == quant_scale_enum::pertensor ||
-           t.qscale_type == quant_scale_enum::dynamic_q) &&
-@@ -905,6 +919,11 @@ class FmhaFwdSplitKVKernel:
+-         (t.qscale_type == quant_scale_enum::pertensor ||
+-          t.qscale_type == quant_scale_enum::dynamic_q) &&
+          a.block_table_ptr != nullptr && !a.is_gappy && a.seqlen_k_ptr != nullptr &&
+          a.page_block_size == 64 && a.batch_stride_k == a.batch_stride_v &&
+          a.nhead_stride_k == a.nhead_stride_v))
+@@ -811,7 +827,12 @@ class FmhaFwdSplitKVApiPool:
+             for i_dtype, (dtype, pool_by_dtype) in enumerate(pool_by_arch.items()):
+                 per_hdim_case = str()
+                 for i_hdim, (hdim, pool_by_hdim) in enumerate(pool_by_dtype.items()):
+-                    max_bm0 = max((t.bm0 for t in pool_by_hdim), default=0)
++                    # the largest tile of each K/V layout: a request falls back to the largest
++                    # tile of its own layout
++                    max_bm0 = {
++                        layout: max(t.bm0 for t in pool_by_hdim if t.kvlayout == layout)
++                        for layout in {t.kvlayout for t in pool_by_hdim}
++                    }
+                     inners = str()
+                     for i_trait, trait in enumerate(pool_by_hdim):
+                         inners += FMHA_FWD_SPLITKV_API_INNER_DISPATCH.format(
+@@ -837,7 +858,7 @@ class FmhaFwdSplitKVApiPool:
+                             F_pagecheck=trait.pagecheck,
+                             F_sink=BOOL_MAP[trait.sink],
+                             F_scheck=trait.scheck,
+-                            F_seqtune=trait.seqtune(max_bm0),
++                            F_seqtune=trait.seqtune(max_bm0[trait.kvlayout]),
+                             F_skcheck=trait.skcheck,
+                             F_dcheck=trait.dcheck,
+                             F_dvcheck=trait.dvcheck,
+@@ -905,6 +926,11 @@ class FmhaFwdSplitKVKernel:
      @property
      def template(self) -> str:
          assert self.F_pipeline.F_lse == "t"
@@ -132,7 +162,7 @@ index cf17574ef2e4..4825ad1f8867 100644
          return FMHA_FWD_KERNEL_HEADER + FMHA_FWD_SPLITKV_KERNEL_BODY.format(
              F_idx=self.F_idx,
              F_arch=self.F_arch,
-@@ -972,6 +991,24 @@ class FmhaFwdSplitKVKernel:
+@@ -972,6 +998,24 @@ class FmhaFwdSplitKVKernel:
                  and self.F_pipeline.F_sink == "f"
              ],
              F_merge_sink=BOOL_MAP[self.F_pipeline.tag in TDM_PIPELINES_TAG],
@@ -157,7 +187,22 @@ index cf17574ef2e4..4825ad1f8867 100644
          )
  
      @property
-@@ -1229,7 +1266,7 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
+@@ -1220,6 +1264,14 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
+                 for mask in get_mask_map(mask_impl).keys():
+                     pipelines.append(Pipeline("qr_tdm_pingpong", "row", "t", "f", "f", "f", "f", "no", "t", squant, "f", "f", mask))  # fmt: skip
+                     pipelines.append(Pipeline("qr_tdm_pingpong", "row", "t", "t", "f", "f", "f", "no", "t", squant, "f", "f", mask))  # fmt: skip
++            # the vectorized paged KV at d64, as fp8bf16's without descales
++            if dtype == "bf16" and hdim == 64:
++                for mask in (
++                    ["s_no", "s_mask"]
++                    if mask_impl == "simplified"
++                    else ["no", "generic"]
++                ):
++                    pipelines.append(Pipeline("qr_tdm_decode_pagedkv", "row", "t", "t", "f", "f", "f", "no", "t", squant, "t", "f", mask, "no", "vectorized"))  # fmt: skip
+         elif dtype in ["fp8", "bf8"]:
+             squant = "t" if dtype == "fp8" else "f"
+             for logits, mask, bias in itertools.product(
+@@ -1229,7 +1281,7 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
                  pipelines.append(Pipeline("qr", "row", "t", "t", "f", "f", logits, bias, "t", squant, "f", "f", mask))  # fmt: skip
          elif dtype == "fp8bf16":
              # per-tensor q/k/v descales; squant is the combine's fp8 output quantization
@@ -166,16 +211,30 @@ index cf17574ef2e4..4825ad1f8867 100644
                  # the padded seqlen_k entry alone: it serves every length as fast as an unpadded one
                  for mask in get_mask_map(mask_impl).keys():
                      pipelines.append(Pipeline("qr_tdm_pingpong", "row", "t", "t", "f", "f", "f", "no", "t", "f", "f", "f", mask, "pertensor"))  # fmt: skip
-@@ -1259,7 +1296,7 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
+@@ -1259,7 +1311,10 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
      @staticmethod
      def get_combine_hdim_tile_size_dict(dtype: str) -> Optional[dict]:
          if dtype == "fp8bf16":
 -            return {"128": FmhaFwdSplitKVCombineTileSize(32, -1)}
-+            return {"64": FmhaFwdSplitKVCombineTileSize(32, -1), "128": FmhaFwdSplitKVCombineTileSize(32, -1)}
++            return {
++                "64": FmhaFwdSplitKVCombineTileSize(32, -1),
++                "128": FmhaFwdSplitKVCombineTileSize(32, -1),
++            }
          return KernelComponentFactoryBase.get_combine_hdim_tile_size_dict(dtype)
  
      @staticmethod
-@@ -1282,10 +1319,12 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
+@@ -1270,7 +1325,9 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
+             return {
+                 #                      bm0, bn0, bk0, bn1, bk1,
+                 "32" : FmhaFwdTileSize( 64,  64,  32,  32,  32,   64,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,  -1),
+-                "64" : FmhaFwdTileSize( 64,  64,  32,  64,  32,   64,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,  -1),
++                # bf16 vectorized pages (fp16 has no pipeline for them): a 64-key page per tile
++                "64" : [FmhaFwdTileSize(64,  64,  32,  64,  32,   64,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,  -1),
++                        FmhaFwdTileSize(16,  64,  64,  64,  64,   64,  1, 4, 1,  1, 4, 1,  16, 16, 32,  16, 16, 32,  -1, CppConstraint(), "qr_tdm_decode_pagedkv")],
+                 "128": [FmhaFwdTileSize(16,  64,  32, 128,  32,  128,  1, 4, 1,  1, 4, 1,  16, 16, 32,  16, 16, 32,  -1, CppConstraint(f"{num_rows} <= 16"), "qr_tdm_pingpong"),
+                         FmhaFwdTileSize(64,  64,  32, 128,  32,  128,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,  -1)],
+                 "256": FmhaFwdTileSize( 64,  64,  32, 256,  32,  256,  4, 1, 1,  4, 1, 1,  16, 16, 32,  16, 16, 32,  -1),
+@@ -1282,10 +1339,12 @@ class KernelComponentFactoryGfx125(KernelComponentFactoryBase):
                  "128": FmhaFwdTileSize( 64,  64,  64, 128,  64,  128,  4, 1, 1,  4, 1, 1,  16, 16, 64,  16, 16, 64,  -1),
              }  # fmt: skip
          elif dtype in ["fp8bf16"]:
@@ -190,47 +249,11 @@ index cf17574ef2e4..4825ad1f8867 100644
                  "128": [FmhaFwdTileSize(16, 128, 128, 128, 128,  128,  1, 4, 1,  1, 4, 1,  16, 16, 128,  16, 16, 128,  -1, CppConstraint(), "qr_tdm_pingpong"),
                          FmhaFwdTileSize(16,  64, 128, 128,  64,  128,  1, 4, 1,  1, 4, 1,  16, 16, 128,  16, 16,  64,  -1, CppConstraint(), "qr_tdm_decode_pagedkv")],
              }  # fmt: skip
-diff --git a/projects/composablekernel/example/ck_tile/01_fmha/example_fmha_fwd.cpp b/projects/composablekernel/example/ck_tile/01_fmha/example_fmha_fwd.cpp
-index a194d029110f..f07441069b32 100644
---- a/projects/composablekernel/example/ck_tile/01_fmha/example_fmha_fwd.cpp
-+++ b/projects/composablekernel/example/ck_tile/01_fmha/example_fmha_fwd.cpp
-@@ -177,7 +177,11 @@ auto create_args(int argc, char* argv[])
-         .insert("dynq_diff",
-                 "0",
-                 "qscale=dynq, v=1: rerun per-tensor on the host-quantized Q, O and LSE must be "
--                "bitwise equal (q_fill=spike)");
-+                "bitwise equal (q_fill=spike)")
-+        .insert("v_basis",
-+                "",
-+                "vectorized K/V: t,d, V is 1 at key t, dimension d and 0 at the other keys; v=1 "
-+                "prints O at d");
- 
-     bool result = arg_parser.parse(argc, argv);
-     return std::make_tuple(result, arg_parser);
-@@ -242,6 +246,7 @@ auto run(const ck_tile::ArgParser& arg_parser)
-     dynq.zero_heads = arg_parser.get_int_vec("q_zero_heads");
-     dynq.k_descale  = arg_parser.get_float("k_descale");
-     dynq.diff_pt    = arg_parser.get_bool("dynq_diff");
-+    dynq.v_basis    = arg_parser.get_int_vec("v_basis");
- 
-     ck_tile::stream_config stream_config{nullptr,
-                                          true,
 diff --git a/projects/composablekernel/example/ck_tile/01_fmha/fmha_fwd_runner.hpp b/projects/composablekernel/example/ck_tile/01_fmha/fmha_fwd_runner.hpp
-index 0092017678a4..8a491fd894ba 100644
+index 5eb857cd6d00..b362c0ebde2e 100644
 --- a/projects/composablekernel/example/ck_tile/01_fmha/fmha_fwd_runner.hpp
 +++ b/projects/composablekernel/example/ck_tile/01_fmha/fmha_fwd_runner.hpp
-@@ -337,6 +337,10 @@ struct fmha_fwd_dynq_options
-     // v=1: rerun the per-tensor kernel on the host-quantized Q, O / LSE bitwise equal; needs one
-     // Q scale on every row (q_fill=spike)
-     bool diff_pt = false;
-+    // vectorized K/V: {t, d}, V is 1 at key t, dimension d of every sequence and kv head and 0 at
-+    // the other keys of the sequences; v=1 prints basis:, O at d (min / max over heads and rows)
-+    // and the largest |O| elsewhere, for each sequence
-+    std::vector<ck_tile::index_t> v_basis{};
- };
- 
- // The host image of the kernel's per-row Q quantization: scale = amax * (1 / 448) and
-@@ -515,6 +519,40 @@ inline void dynq_fill_q_row(const std::string& fill,
+@@ -515,6 +515,40 @@ inline void dynq_fill_q_row(const std::string& fill,
      }
  }
  
@@ -271,7 +294,7 @@ index 0092017678a4..8a491fd894ba 100644
  template <typename DataTypeConfig>
  fwd_result fmha_fwd_run(mode_enum mode,
                          ck_tile::index_t batch,
-@@ -935,13 +973,14 @@ fwd_result fmha_fwd_run(mode_enum mode,
+@@ -936,13 +970,14 @@ fwd_result fmha_fwd_run(mode_enum mode,
          std::cerr << "row-major MXFP8 V has instances only on gfx1250" << std::endl;
          return fwd_result::no_instance;
      }
@@ -290,51 +313,45 @@ index 0092017678a4..8a491fd894ba 100644
                    << std::endl;
          return fwd_result::invalid_args;
      }
-@@ -963,6 +1002,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
-         std::cerr << "q_zero_heads must be in [0, h)" << std::endl;
-         return fwd_result::invalid_args;
-     }
-+    if(!dynq.v_basis.empty() && (dynq.v_basis.size() != 2 || !kv_vectorized ||
-+                                 dynq.v_basis[1] < 0 || hdim_v <= dynq.v_basis[1]))
-+    {
-+        std::cerr << "v_basis takes t,d with 0 <= d < hdim_v, on vectorized K/V" << std::endl;
-+        return fwd_result::invalid_args;
-+    }
-     if(dynq.k_descale < 0.f ||
-        (0.f < dynq.k_descale && qscale.type != quant_scale_enum::pertensor && !dynamic_q))
-     {
-@@ -1144,7 +1189,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
+@@ -1145,7 +1180,19 @@ fwd_result fmha_fwd_run(mode_enum mode,
          // one query token of q heads that merge into a head group, of one head too
          const bool merged_decode =
              bias.type == bias_enum::no_bias && merges_heads && max_seqlen_q == 1;
 -        if(merged_decode && nhead_k < nhead)
++        // the decode instances: fp8bf16 d64 / d128 with descales, and unscaled bf16 d64 on
++        // vectorized pages
++        const bool decode_instances =
++            tdm && hdim_v == hdim_q && mode == mode_enum::batch &&
++            ((data_type == "fp8bf16" && (hdim_q == 64 || hdim_q == 128) &&
++              (qscale.type == quant_scale_enum::pertensor || dynamic_q)) ||
++             (data_type == "bf16" && hdim_q == 64 && qscale.type == quant_scale_enum::no_scale &&
++              kv_vectorized));
 +        // the vectorized (decode) instances merge up to a tile of 16 query tokens of a head group
-+        const bool merged_queries =
-+            bias.type == bias_enum::no_bias && merges_heads && nhead_k < nhead && tdm &&
-+            kv_vectorized && data_type == "fp8bf16" && (hdim_q == 64 || hdim_q == 128) &&
-+            1 < max_seqlen_q && max_seqlen_q <= 16;
++        const bool merged_queries = bias.type == bias_enum::no_bias && merges_heads &&
++                                    nhead_k < nhead && decode_instances && kv_vectorized &&
++                                    1 < max_seqlen_q && max_seqlen_q <= 16;
 +        if((merged_decode || merged_queries) && nhead_k < nhead)
          {
              nhead_merged        = nhead_k;
              max_seqlen_q_merged = max_seqlen_q * (nhead / nhead_k);
-@@ -1178,7 +1228,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
+@@ -1179,7 +1226,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
                                                        hdim_v,
                                                        p_drop,
                                                        num_splits);
 -        // The fp8bf16 d128 decode instances combine up to a cluster of splits themselves
-+        // The fp8bf16 d64 / d128 decode instances combine up to a cluster of splits themselves
++        // The decode instances combine up to a cluster of splits themselves
          // (FmhaFwdSplitKVKernel::kClusterCombine), so they take a cluster of splits at most, or
          // several whole clusters on very long ranges. With S the splits of a 256-workgroup grid
          // (a power of two), the paged instances take:
-@@ -1196,13 +1246,17 @@ fwd_result fmha_fwd_run(mode_enum mode,
+@@ -1197,13 +1244,16 @@ fwd_result fmha_fwd_run(mode_enum mode,
          // two tiles or more a split on a grid of at most 512 workgroups, up to a cluster of
          // splits, and on longer ranges keep the split count above and the combine kernel.
          const int max_cluster = ck_tile::get_max_cluster_size();
 -        if(tdm && data_type == "fp8bf16" && hdim_q == 128 && hdim_v == 128 &&
-+        if(tdm && data_type == "fp8bf16" && (hdim_q == 64 || hdim_q == 128) && hdim_v == hdim_q &&
-            mode == mode_enum::batch && (qscale.type == quant_scale_enum::pertensor || dynamic_q) &&
+-           mode == mode_enum::batch && (qscale.type == quant_scale_enum::pertensor || dynamic_q) &&
 -           merged_decode && p_drop == 0.0f && 1 < max_cluster)
-+           (merged_decode || merged_queries) && p_drop == 0.0f && 1 < max_cluster)
++        if(decode_instances && (merged_decode || merged_queries) && p_drop == 0.0f &&
++           1 < max_cluster)
          {
 +            // A d64 tile is about half the work of a d128 one: the paged d64 instances of one
 +            // query token take grids of twice the workgroups.
@@ -348,7 +365,7 @@ index 0092017678a4..8a491fd894ba 100644
              constexpr int kLongTiles         = 8;  // a split
              constexpr int kWideTilesEnd      = 72; // a split on the 512-workgroup grid
              constexpr int kWideFromLongTiles = 28; // a split on the 256-workgroup grid
-@@ -1217,10 +1271,10 @@ fwd_result fmha_fwd_run(mode_enum mode,
+@@ -1218,10 +1268,10 @@ fwd_result fmha_fwd_run(mode_enum mode,
                      n *= 2;
                  return n;
              };
@@ -362,7 +379,7 @@ index 0092017678a4..8a491fd894ba 100644
              const auto power_of_two_ceil = [](int n) {
                  int p = 1;
                  while(p < n)
-@@ -1231,12 +1285,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
+@@ -1232,12 +1282,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
              const int per_tile_splits =
                  kPerTileTiles <= num_kv_tiles
                      ? std::min(power_of_two(
@@ -377,7 +394,7 @@ index 0092017678a4..8a491fd894ba 100644
                                         num_kv_tiles / (kLongTiles * max_cluster)}));
              if(kv_vectorized && 1 < clusters && kGroupedTiles <= num_kv_tiles)
                  num_splits = clusters * max_cluster;
-@@ -1246,9 +1300,19 @@ fwd_result fmha_fwd_run(mode_enum mode,
+@@ -1247,9 +1297,19 @@ fwd_result fmha_fwd_run(mode_enum mode,
              else if(kv_vectorized)
                  num_splits = num_kv_tiles <= long_splits       ? per_tile_splits
                               : num_kv_tiles <= 2 * long_splits ? std::max(1, long_splits / 2)
@@ -398,81 +415,7 @@ index 0092017678a4..8a491fd894ba 100644
          }
      }
      if(128 < num_splits)
-@@ -1743,6 +1807,18 @@ fwd_result fmha_fwd_run(mode_enum mode,
-                         paged_at(v_host, page, h, s, d) = tail_value(v_nan);
-                 }
-         }
-+
-+        if(!dynq.v_basis.empty())
-+            for(ck_tile::index_t wb = 0; wb < batch; ++wb)
-+                for(ck_tile::index_t t = 0; t < seqlen_ks[wb]; ++t)
-+                {
-+                    const int32_t page = block_table_host(wb, t / page_block_size);
-+                    for(ck_tile::index_t h = 0; h < nhead_k; ++h)
-+                        for(ck_tile::index_t d = 0; d < hdim_v; ++d)
-+                            paged_at(v_host, page, h, t % page_block_size, d) =
-+                                ck_tile::type_convert<VDataType>(
-+                                    t == dynq.v_basis[0] && d == dynq.v_basis[1] ? 1.f : 0.f);
-+                }
-     }
-     if(init_sink_value != 0)
-     {
-@@ -2813,16 +2889,28 @@ fwd_result fmha_fwd_run(mode_enum mode,
-             for(int i = 0; i < 3; ++i)
-                 HIP_CHECK_ERROR(hipGraphLaunch(graph_exec, graph_stream));
-             HIP_CHECK_ERROR(hipStreamSynchronize(graph_stream));
-+            // the replays timed end to end, on the host and by events on their stream; both
-+            // include any time the device waits for a late replay launch
-+            hipEvent_t start, stop;
-+            HIP_CHECK_ERROR(hipEventCreate(&start));
-+            HIP_CHECK_ERROR(hipEventCreate(&stop));
-             const auto t0 = std::chrono::steady_clock::now();
-+            HIP_CHECK_ERROR(hipEventRecord(start, graph_stream));
-             for(int i = 0; i < replays; ++i)
-                 HIP_CHECK_ERROR(hipGraphLaunch(graph_exec, graph_stream));
-+            HIP_CHECK_ERROR(hipEventRecord(stop, graph_stream));
-             HIP_CHECK_ERROR(hipStreamSynchronize(graph_stream));
-+            const double calls = static_cast<double>(replays) * splitkv.graph_calls;
-             const double us =
-                 std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0)
-                     .count() /
--                (static_cast<double>(replays) * splitkv.graph_calls);
-+                calls;
-+            float event_ms = 0;
-+            HIP_CHECK_ERROR(hipEventElapsedTime(&event_ms, start, stop));
-+            HIP_CHECK_ERROR(hipEventDestroy(start));
-+            HIP_CHECK_ERROR(hipEventDestroy(stop));
-             std::cout << std::fixed << ", graph:" << std::setprecision(2) << us << " us"
--                      << std::flush;
-+                      << ", graph_event:" << 1000.0 * event_ms / calls << " us" << std::flush;
-         }
-     }
- 
-@@ -3073,6 +3161,23 @@ fwd_result fmha_fwd_run(mode_enum mode,
-         }
-         // dynamic Q: O against the unquantized bf16 Q, recorded only
-         double dynq_bf16q_err = 0;
-+        std::ostringstream basis_out;
-+        // fp8bf16: ||O - ref|| / ||ref|| over all sequences, and the largest |O - ref|, against
-+        // the unquantized bf16 Q with dynamic Q and against o_host_ref otherwise; recorded only
-+        [[maybe_unused]] double rel_rms_num = 0, rel_rms_den = 0, max_abs_err = 0;
-+        // dynamic Q: o_host_ref against o_bf16q, the loss of quantizing Q that no kernel avoids
-+        [[maybe_unused]] double rel_rms_ideal_num = 0;
-+        [[maybe_unused]] const auto add_rel_rms = [&](const auto& out, const auto& ref) {
-+            out.ForEach([&](auto& self, auto i) {
-+                const double r = ck_tile::type_convert<float>(ref(i));
-+                const double e = ck_tile::type_convert<float>(self(i)) - r;
-+                rel_rms_num += e * e;
-+                rel_rms_den += r * r;
-+                // negated so that a NaN is kept
-+                if(!(std::abs(e) <= max_abs_err))
-+                    max_abs_err = std::abs(e);
-+            });
-+        };
- 
-         auto p_compute_element_func = ck_tile::identity{};
- 
-@@ -3593,12 +3698,58 @@ fwd_result fmha_fwd_run(mode_enum mode,
+@@ -3594,12 +3654,58 @@ fwd_result fmha_fwd_run(mode_enum mode,
  
                  // Use smaller rtol/atol as LSE is computed and stored in fp32, so there is no
                  // precision loss due to conversion
@@ -509,21 +452,21 @@ index 0092017678a4..8a491fd894ba 100644
 +                                continue;
 +                            double a = 0;
 +                            for(ck_tile::index_t i_d = 0; i_d < hdim_q; ++i_d)
-+                                a = std::max<double>(a,
-+                                             std::abs(ck_tile::type_convert<float>(
-+                                                 q_host_ref(i_h, i_q, i_d)) *
-+                                                      ck_tile::type_convert<float>(
-+                                                          k_host_ref(i_h, i_k, i_d))));
++                                a = std::max<double>(
++                                    a,
++                                    std::abs(
++                                        ck_tile::type_convert<float>(q_host_ref(i_h, i_q, i_d)) *
++                                        ck_tile::type_convert<float>(k_host_ref(i_h, i_k, i_d))));
 +                            a = 0 < a ? std::exp2(std::floor(std::log2(a))) : 0;
 +                            bounds.add(s, eps * scale * a);
 +                        }
 +                        const double o = lse_host_result(idx), r = lse_host_ref(idx);
-+                        const bool ok  = bounds.contains(o, r);
++                        const bool ok = bounds.contains(o, r);
 +                        if(!ok && err_count++ < 16)
-+                            std::cerr << "LSE Error: Incorrect results! out[" << i_h << ","
-+                                      << i_q << "] != ref: " << std::setprecision(7) << o
-+                                      << " != " << r << " (fp8 WMMA bounds " << bounds.lo()
-+                                      << ", " << bounds.hi() << ")" << std::endl;
++                            std::cerr << "LSE Error: Incorrect results! out[" << i_h << "," << i_q
++                                      << "] != ref: " << std::setprecision(7) << o << " != " << r
++                                      << " (fp8 WMMA bounds " << bounds.lo() << ", " << bounds.hi()
++                                      << ")" << std::endl;
 +                        cur_pass = cur_pass && ok;
 +                    });
 +                }
@@ -537,72 +480,8 @@ index 0092017678a4..8a491fd894ba 100644
  
                  pass &= cur_pass;
                  if(!cur_pass)
-@@ -3901,6 +4052,22 @@ fwd_result fmha_fwd_run(mode_enum mode,
-             else if(o_perm) o_host_result.ForEach([&](auto& self, auto idx) { self(idx) = o_host(b_idx, idx[0], idx[1] + query_offset, idx[2]); });
-             else       o_host_result.ForEach([&](auto& self, auto idx) { self(idx) = o_host(b_idx, idx[1] + query_offset, idx[0], idx[2]); });
-             // clang-format on
-+            if(!dynq.v_basis.empty())
-+            {
-+                double lo = std::numeric_limits<double>::infinity(), hi = -lo, off = 0;
-+                o_host_result.ForEach([&](auto& self, auto i) {
-+                    const double o = ck_tile::type_convert<float>(self(i));
-+                    if(static_cast<ck_tile::index_t>(i[2]) == dynq.v_basis[1])
-+                    {
-+                        lo = std::min(lo, o);
-+                        hi = std::max(hi, o);
-+                    }
-+                    else if(!(std::abs(o) <= off))
-+                        off = std::abs(o);
-+                });
-+                basis_out << " " << wb << ":" << std::setprecision(9) << lo << "/" << hi << "/"
-+                          << off;
-+            }
-             if constexpr(std::is_same_v<DataTypeConfig, FmhaFwdFp8Bf16>)
-             {
-                 if(dynamic_q)
-@@ -3947,7 +4114,14 @@ fwd_result fmha_fwd_run(mode_enum mode,
-                             std::abs(static_cast<double>(ck_tile::type_convert<float>(self(i))) -
-                                      o_bf16q(i)));
-                     });
-+                    add_rel_rms(o_host_result, o_bf16q);
-+                    o_host_ref.ForEach([&](auto& self, auto i) {
-+                        const double e = ck_tile::type_convert<float>(self(i)) - o_bf16q(i);
-+                        rel_rms_ideal_num += e * e;
-+                    });
-                 }
-+                else
-+                    add_rel_rms(o_host_result, o_host_ref);
-             }
-             // For the quantized paths two derived checks replace this one.
-             auto stock_check = [&] {
-@@ -4053,6 +4227,25 @@ fwd_result fmha_fwd_run(mode_enum mode,
- 
-         if(dynamic_q)
-             std::cout << ", dynq_bf16q_err:" << dynq_bf16q_err << std::flush;
-+        if constexpr(std::is_same_v<DataTypeConfig, FmhaFwdFp8Bf16>)
-+        {
-+            // the timing left the stream at fixed, 2 digits
-+            const auto flags     = std::cout.flags();
-+            const auto precision = std::cout.precision();
-+            std::cout << std::scientific << std::setprecision(3) << ", rel_rms:";
-+            if(0 < rel_rms_den)
-+                std::cout << std::sqrt(rel_rms_num / rel_rms_den);
-+            else
-+                std::cout << "zero_ref";
-+            if(dynamic_q && 0 < rel_rms_den)
-+                std::cout << ", rel_rms_ideal:" << std::sqrt(rel_rms_ideal_num / rel_rms_den);
-+            if(!dynq.v_basis.empty())
-+                std::cout << ", v_descale:" << std::setprecision(9) << v_descale_host(0)
-+                          << ", basis:" << basis_out.str();
-+            std::cout << ", max_abs_err:" << max_abs_err << std::flush;
-+            std::cout.flags(flags);
-+            std::cout.precision(precision);
-+        }
- 
-         // a split-kv workspace row left unwritten shows as NaN in O, a nondeterministic run as a
-         // difference
 diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/block/block_fmha_splitkv_cluster_combine.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/block/block_fmha_splitkv_cluster_combine.hpp
-index c4446d0109e8..6adea95ca2eb 100644
+index c4446d0109e8..bc7bed0c7618 100644
 --- a/projects/composablekernel/include/ck_tile/ops/fmha/block/block_fmha_splitkv_cluster_combine.hpp
 +++ b/projects/composablekernel/include/ck_tile/ops/fmha/block/block_fmha_splitkv_cluster_combine.hpp
 @@ -9,7 +9,9 @@ namespace ck_tile {
@@ -672,7 +551,7 @@ index c4446d0109e8..6adea95ca2eb 100644
      };
  
  #if defined(__gfx125__)
-@@ -71,24 +89,37 @@ struct BlockFmhaSplitKVClusterCombine
+@@ -71,7 +89,8 @@ struct BlockFmhaSplitKVClusterCombine
                                         index_t i_split,
                                         index_t num_splits,
                                         index_t num_group_rows,
@@ -680,30 +559,9 @@ index c4446d0109e8..6adea95ca2eb 100644
 +                                       index_t hdim_v,
 +                                       const Queries& queries = {})
      {
--        if(num_splits > 1)
--            cluster_sync_memory();
--        else
--        {
--            // one split (with an LSE output): the rows were stored by the other waves of this
--            // workgroup
--            buffer_store_fence(0);
--            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
--            __builtin_amdgcn_s_barrier();
--            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
--        }
-+        const auto sync = [&]() {
-+            if(num_splits > 1)
-+                cluster_sync_memory();
-+            else
-+            {
-+                // one split (with an LSE output): the rows were stored by the other waves of this
-+                // workgroup
-+                buffer_store_fence(0);
-+                __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
-+                __builtin_amdgcn_s_barrier();
-+                __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
-+            }
-+        };
+         if(num_splits > 1)
+             cluster_sync_memory();
+@@ -87,8 +106,17 @@ struct BlockFmhaSplitKVClusterCombine
          // the splits padded to a power of two, so that a thread's loads are a constant count
          const auto combine = [&](auto n) {
              constexpr index_t kParts = decltype(n)::value;
@@ -719,12 +577,11 @@ index c4446d0109e8..6adea95ca2eb 100644
 +                                                     num_splits,
 +                                                     num_group_rows,
 +                                                     hdim_v,
-+                                                     queries,
-+                                                     sync);
++                                                     queries);
          };
          if(num_splits <= 2)
              combine(number<2>{});
-@@ -115,15 +146,25 @@ struct BlockFmhaSplitKVClusterCombine
+@@ -115,7 +143,8 @@ struct BlockFmhaSplitKVClusterCombine
                                                 index_t num_group_rows,
                                                 index_t hdim_v,
                                                 int32_t* counters,
@@ -734,27 +591,16 @@ index c4446d0109e8..6adea95ca2eb 100644
      {
          constexpr index_t kShares = kMaxShares;
          const index_t count       = group_splits;
-         const index_t i_local     = i_split % count;
+@@ -123,7 +152,7 @@ struct BlockFmhaSplitKVClusterCombine
          const index_t i_first     = i_split - i_local;
--        cluster_sync_memory();
--        CombineRows<kShares, kShares, false, false>(
+         cluster_sync_memory();
+         CombineRows<kShares, kShares, false, false>(
 -            parts, out, i_m0, i_first, 1, count, i_local, count, num_group_rows, hdim_v);
-+        CombineRows<kShares, kShares, false, false>(parts,
-+                                                    out,
-+                                                    i_m0,
-+                                                    i_first,
-+                                                    1,
-+                                                    count,
-+                                                    i_local,
-+                                                    count,
-+                                                    num_group_rows,
-+                                                    hdim_v,
-+                                                    queries,
-+                                                    [] { cluster_sync_memory(); });
++            parts, out, i_m0, i_first, 1, count, i_local, count, num_group_rows, hdim_v, queries);
  
          // The last cluster reads the rows at device scope (SCOPE_DEV) with no release / acquire
          // around the count (their global_wb / global_inv cost more than the combine). That holds
-@@ -153,8 +194,18 @@ struct BlockFmhaSplitKVClusterCombine
+@@ -153,8 +182,17 @@ struct BlockFmhaSplitKVClusterCombine
              return;
          const auto combine = [&](auto n) {
              constexpr index_t kParts = decltype(n)::value;
@@ -770,40 +616,24 @@ index c4446d0109e8..6adea95ca2eb 100644
 +                                                     count,
 +                                                     num_group_rows,
 +                                                     hdim_v,
-+                                                     queries,
-+                                                     [] {});
++                                                     queries);
          };
          if(clusters <= 2)
              combine(number<2>{});
-@@ -174,7 +225,9 @@ struct BlockFmhaSplitKVClusterCombine
-     // partials are of the output's type, in the leading bytes of the workspace's rows.
-     // kDeviceScope: the partials were stored at device scope by other clusters.
-     // kToOutput: into the final output, else into slot i_first at device scope.
--    template <index_t kParts, index_t kShares, bool kDeviceScope, bool kToOutput>
-+    // sync: run by every thread between the offsets and the loads, the barrier that makes the
-+    // partials visible (the offsets go under its wait for this workgroup's stores).
-+    template <index_t kParts, index_t kShares, bool kDeviceScope, bool kToOutput, typename Sync>
-     CK_TILE_DEVICE static void CombineRows(const Partials& parts,
-                                            const Output& out,
-                                            index_t i_m0,
-@@ -184,7 +237,9 @@ struct BlockFmhaSplitKVClusterCombine
+@@ -184,7 +222,8 @@ struct BlockFmhaSplitKVClusterCombine
                                             index_t i_share,
                                             index_t num_shares,
                                             index_t num_group_rows,
 -                                           index_t hdim_v)
 +                                           index_t hdim_v,
-+                                           const Queries& queries,
-+                                           const Sync& sync)
++                                           const Queries& queries)
      {
          constexpr index_t kDims    = kDimsPerThread;
          constexpr index_t kThreads = kThreadsPerRow;
-@@ -212,8 +267,18 @@ struct BlockFmhaSplitKVClusterCombine
-         const index_t row_end  = min(row0 + rows_per, num_rows);
-         const index_t i_slot   = get_thread_id() / kThreads;
+@@ -214,6 +253,17 @@ struct BlockFmhaSplitKVClusterCombine
          const index_t i_d      = (get_thread_id() % kThreads) * kDims;
--        if(i_d >= hdim_v || row0 + i_slot >= row_end)
--            return;
-+        const bool idle        = i_d >= hdim_v || row0 + i_slot >= row_end;
+         if(i_d >= hdim_v || row0 + i_slot >= row_end)
+             return;
 +        // the offset of row i_row of the head group, in elements
 +        const auto row_at = [&](auto i_row, index_t row_stride, [[maybe_unused]] auto seq_stride) {
 +            if constexpr(kMergedQueries)
@@ -818,7 +648,7 @@ index c4446d0109e8..6adea95ca2eb 100644
  
          using OaccVec = ext_vector_t<OaccDataType, kDims>;
          using PartVec = thread_buffer<FinalODataType, kDims>;
-@@ -229,13 +294,21 @@ struct BlockFmhaSplitKVClusterCombine
+@@ -229,10 +279,13 @@ struct BlockFmhaSplitKVClusterCombine
              static_for<0, kParts, 1>{}([&](auto s) {
                  const index_t i_s = min(index_t{s}, num_parts - 1);
                  lse_at[j][s] =
@@ -832,18 +662,10 @@ index c4446d0109e8..6adea95ca2eb 100644
 +                    (i_s * o_step + row_at(i_row, parts.row_stride_o, parts.seq_stride_o)) *
 +                        kOaccBytes +
 +                    i_d * sizeof(FinalODataType);
-+                // here, ahead of sync: the compiler would sink them past it into the loads' branch
-+                asm volatile("" : "+v"(lse_at[j][s]), "+v"(o_at[j][s]));
              });
          });
          __builtin_amdgcn_sched_barrier(0);
-+        sync();
-+        if(idle)
-+            return;
-         static_for<0, kRows, 1>{}([&](auto j) {
-             static_for<0, kParts, 1>{}([&](auto s) {
-                 if constexpr(kDeviceScope)
-@@ -297,12 +370,18 @@ struct BlockFmhaSplitKVClusterCombine
+@@ -297,12 +350,18 @@ struct BlockFmhaSplitKVClusterCombine
                  static_for<0, kDims, 1>{}([&](auto d) {
                      o_row[d] = type_convert<FinalODataType>(acc[decltype(d)::value] * rcp);
                  });
@@ -864,7 +686,7 @@ index c4446d0109e8..6adea95ca2eb 100644
              }
              else
              {
-@@ -317,14 +396,19 @@ struct BlockFmhaSplitKVClusterCombine
+@@ -317,14 +376,19 @@ struct BlockFmhaSplitKVClusterCombine
                  amd_buffer_store_impl<FinalODataType, kDims, amd_buffer_coherence_enum::DEVICE>(
                      v,
                      o_acc_res,
@@ -1002,7 +824,7 @@ index d0b4ddd80933..0be607ded231 100644
  
  // clang-format off
 diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/kernel/fmha_fwd_splitkv_kernel.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/kernel/fmha_fwd_splitkv_kernel.hpp
-index c015efdf3510..86457244867f 100644
+index c015efdf3510..8b49fe9d780d 100644
 --- a/projects/composablekernel/include/ck_tile/ops/fmha/kernel/fmha_fwd_splitkv_kernel.hpp
 +++ b/projects/composablekernel/include/ck_tile/ops/fmha/kernel/fmha_fwd_splitkv_kernel.hpp
 @@ -83,6 +83,7 @@ struct FmhaFwdSplitKVKernel
@@ -1086,53 +908,75 @@ index c015efdf3510..86457244867f 100644
          const uint64_t words[kPreloadWords] = {w...};
          PreloadKargs p;
          __builtin_memcpy(&p, words, sizeof(p));
-@@ -1655,6 +1674,29 @@ struct FmhaFwdSplitKVKernel
-                                       smem_ptr,
-                                       sink_v);
+@@ -1657,24 +1676,32 @@ struct FmhaFwdSplitKVKernel
              }
-+            else if constexpr(kMergeSeqLenQ)
-+            {
-+                // the merged rows' query positions take the magic numbers of seqlen_q
-+                return FmhaPipeline{}(q_dram_input,
-+                                      k_dram_window_lengths,
-+                                      k_page_block_navigator,
-+                                      v_dram_window_lengths,
-+                                      v_page_block_navigator,
-+                                      bias_dram_window,
-+                                      lse_acc_dram_window,
-+                                      num_splits,
-+                                      i_split_,
-+                                      mask,
-+                                      position_encoding,
-+                                      kargs.scale_s,
-+                                      variant,
-+                                      variant_params,
-+                                      block_indices,
-+                                      kv_l2p_offset,
-+                                      smem_ptr,
-+                                      sink_v,
-+                                      kargs.seqlen_q_mdiv);
-+            }
              else
              {
-                 return FmhaPipeline{}(q_dram_input,
-@@ -1723,7 +1765,88 @@ struct FmhaFwdSplitKVKernel
-                 sequence<kPadSeqLenQ, kPadHeadDimV>{});
-         };
+-                return FmhaPipeline{}(q_dram_input,
+-                                      k_dram_window_lengths,
+-                                      k_page_block_navigator,
+-                                      v_dram_window_lengths,
+-                                      v_page_block_navigator,
+-                                      bias_dram_window,
+-                                      lse_acc_dram_window,
+-                                      num_splits,
+-                                      i_split_,
+-                                      mask,
+-                                      position_encoding,
+-                                      kargs.scale_s,
+-                                      variant,
+-                                      variant_params,
+-                                      block_indices,
+-                                      kv_l2p_offset,
+-                                      smem_ptr,
+-                                      sink_v);
++                // merged queries: the rows' query positions take the magic numbers of seqlen_q
++                const auto run = [&](const auto&... seqlen_q_mdiv) {
++                    return FmhaPipeline{}(q_dram_input,
++                                          k_dram_window_lengths,
++                                          k_page_block_navigator,
++                                          v_dram_window_lengths,
++                                          v_page_block_navigator,
++                                          bias_dram_window,
++                                          lse_acc_dram_window,
++                                          num_splits,
++                                          i_split_,
++                                          mask,
++                                          position_encoding,
++                                          kargs.scale_s,
++                                          variant,
++                                          variant_params,
++                                          block_indices,
++                                          kv_l2p_offset,
++                                          smem_ptr,
++                                          sink_v,
++                                          seqlen_q_mdiv...);
++                };
++                if constexpr(kMergeSeqLenQ)
++                    return run(kargs.seqlen_q_mdiv);
++                else
++                    return run();
+             }
+         }();
  
--        if constexpr(kClusterCombine)
-+        if constexpr(kClusterCombine && kMergeSeqLenQ)
-+        {
-+            if(kargs.combine.o_ptr != nullptr)
-+            {
-+                using FinalODataType = FinalODataType_;
-+                static_assert(sizeof(FinalODataType) <= sizeof(OaccDataType));
-+                // Stores the tile in the output's type to the head group's merged rows at ptr: Q
-+                // heads row_stride elements apart, their query tokens seq_stride apart.
-+                const auto store_rows =
-+                    [&](FinalODataType* ptr, index_t row_stride, index_t seq_stride) {
-+                        const auto rows_dram = pad_tensor_view(
-+                            transform_tensor_view(
+@@ -1729,17 +1756,35 @@ struct FmhaFwdSplitKVKernel
+             {
+                 using FinalODataType = FinalODataType_;
+                 static_assert(sizeof(FinalODataType) <= sizeof(OaccDataType));
+-                // Stores the tile in the output's type to the head group's rows at ptr, row_stride
+-                // elements apart. seqlen_q is 1 here (see ClusterCombine), so a row is a Q head of
+-                // the group and the view needs no merged-row transform.
+-                const auto store_rows = [&](FinalODataType* ptr, index_t row_stride) {
++                // Stores the tile in the output's type to the head group's rows at ptr, Q heads
++                // row_stride elements apart. With merged queries, the query tokens of a Q head are
++                // seq_stride apart; without, seqlen_q is 1 (see ClusterCombine), so a row is a Q
++                // head of the group and the view needs no merged-row transform.
++                const auto store_rows = [&](FinalODataType* ptr,
++                                            index_t row_stride,
++                                            [[maybe_unused]] index_t seq_stride) {
++                    const auto rows_dram_naive = [&] {
++                        if constexpr(kMergeSeqLenQ)
++                            return transform_tensor_view(
 +                                make_naive_tensor_view<address_space_enum::global>(
 +                                    ptr,
 +                                    make_tuple(kargs.nhead_ratio_qk, kargs.seqlen_q, kargs.hdim_v),
@@ -1141,72 +985,102 @@ index c015efdf3510..86457244867f 100644
 +                                    number<1>{}),
 +                                make_tuple(merge_rows, make_pass_through_transform(kargs.hdim_v)),
 +                                make_tuple(sequence<0, 1>{}, sequence<2>{}),
-+                                make_tuple(sequence<0>{}, sequence<1>{})),
-+                            make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN1>{}),
-+                            sequence<kPadSeqLenQ, kPadHeadDimV>{});
-+                        auto rows_dram_window = make_tile_window(
-+                            rows_dram,
-+                            make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN1>{}),
-+                            {i_m0, i_n1});
-+                        store_tile(rows_dram_window, cast_tile_pk<FinalODataType>(o_acc_tile));
-+                    };
-+                if(kargs.num_splits == 1 && kargs.combine.lse_ptr == nullptr)
-+                {
-+                    store_rows(reinterpret_cast<FinalODataType*>(kargs.combine.o_ptr) +
-+                                   static_cast<long_index_t>(i_nhead) * kargs.nhead_ratio_qk *
-+                                       kargs.combine.nhead_stride_o +
-+                                   static_cast<long_index_t>(i_batch) *
-+                                       kargs.combine.batch_stride_o,
++                                make_tuple(sequence<0>{}, sequence<1>{}));
++                        else
++                            return make_naive_tensor_view<address_space_enum::global>(
++                                ptr,
++                                make_tuple(kargs.nhead_ratio_qk, kargs.hdim_v),
++                                make_tuple(row_stride, 1),
++                                number<FmhaPipeline::kAlignmentOacc>{},
++                                number<1>{});
++                    }();
+                     const auto rows_dram = pad_tensor_view(
+-                        make_naive_tensor_view<address_space_enum::global>(
+-                            ptr,
+-                            make_tuple(kargs.nhead_ratio_qk, kargs.hdim_v),
+-                            make_tuple(row_stride, 1),
+-                            number<FmhaPipeline::kAlignmentOacc>{},
+-                            number<1>{}),
++                        rows_dram_naive,
+                         make_tuple(number<FmhaPipeline::kM0>{}, number<FmhaPipeline::kN1>{}),
+                         sequence<kPadSeqLenQ, kPadHeadDimV>{});
+                     auto rows_dram_window = make_tile_window(
+@@ -1752,24 +1797,42 @@ struct FmhaFwdSplitKVKernel
+                 // the split takes the general path, which copies the LSE.)
+                 if(kargs.num_splits == 1 && kargs.combine.lse_ptr == nullptr)
+                 {
++                    const index_t seq_stride_o = [&] {
++                        if constexpr(kMergeSeqLenQ)
++                            return kargs.combine.stride_o;
++                        else
++                            return index_t{0};
++                    }();
+                     store_rows(reinterpret_cast<FinalODataType*>(kargs.combine.o_ptr) +
+                                    static_cast<long_index_t>(i_nhead) * kargs.nhead_ratio_qk *
+                                        kargs.combine.nhead_stride_o +
+                                    static_cast<long_index_t>(i_batch) *
+                                        kargs.combine.batch_stride_o,
+-                               kargs.combine.nhead_stride_o);
 +                               kargs.combine.nhead_stride_o,
-+                               kargs.combine.stride_o);
-+                    return;
-+                }
-+                constexpr index_t kScale = sizeof(OaccDataType) / sizeof(FinalODataType);
-+                store_rows(reinterpret_cast<FinalODataType*>(o_acc_ptr),
++                               seq_stride_o);
+                     return;
+                 }
+                 // The cluster combines the partials itself: they are stored in the output's
+                 // type, in the leading bytes of the rows the workspace has for this split.
+                 constexpr index_t kScale = sizeof(OaccDataType) / sizeof(FinalODataType);
+                 store_rows(reinterpret_cast<FinalODataType*>(o_acc_ptr),
+-                           kargs.nhead_stride_o_acc * kScale);
 +                           kargs.nhead_stride_o_acc * kScale,
 +                           kargs.stride_o_acc * kScale);
-+
-+                const auto parts = MakeCombinePartials(kargs, i_nhead, i_batch);
-+                const auto out   = MakeCombineOutput(kargs, i_nhead, i_batch);
+ 
+                 // The workgroups of the tile's cluster combine the partials: launch with cluster
+                 // x = the splits of one (<= kMaxClusterSplits).
+                 const auto parts = MakeCombinePartials(kargs, i_nhead, i_batch);
+                 const auto out   = MakeCombineOutput(kargs, i_nhead, i_batch);
 +                // the padding rows past the head group's are never stored
-+                const index_t num_group_rows = kargs.nhead_ratio_qk * kargs.seqlen_q;
-+                const typename ClusterCombiner<>::Queries queries{kargs.seqlen_q,
-+                                                                  kargs.seqlen_q_mdiv};
-+                if constexpr(kSeveralClusters)
-+                    ClusterCombiner<>::CombineClusters(
-+                        parts,
-+                        out,
-+                        i_m0,
-+                        i_split,
-+                        kargs.combine.group_splits,
-+                        kargs.num_splits,
++                const index_t num_group_rows =
++                    kMergeSeqLenQ ? kargs.nhead_ratio_qk * kargs.seqlen_q : kargs.nhead_ratio_qk;
++                const auto queries = [&] {
++                    if constexpr(kMergeSeqLenQ)
++                        return typename ClusterCombiner<>::Queries{kargs.seqlen_q,
++                                                                   kargs.seqlen_q_mdiv};
++                    else
++                        return typename ClusterCombiner<>::Queries{};
++                }();
+                 if constexpr(kSeveralClusters)
+                     ClusterCombiner<>::CombineClusters(
+                         parts,
+@@ -1778,7 +1841,7 @@ struct FmhaFwdSplitKVKernel
+                         i_split,
+                         kargs.combine.group_splits,
+                         kargs.num_splits,
+-                        kargs.nhead_ratio_qk,
 +                        num_group_rows,
-+                        kargs.hdim_v,
-+                        kargs.combine.counters_ptr +
-+                            ((static_cast<long_index_t>(i_batch) * kargs.combine.counter_heads +
-+                              i_nhead) *
-+                                 NumTilesM(kargs) +
-+                             i_tile_m) *
-+                                kMaxClusterSplits,
+                         kargs.hdim_v,
+                         kargs.combine.counters_ptr +
+                             ((static_cast<long_index_t>(i_batch) * kargs.combine.counter_heads +
+@@ -1786,15 +1849,17 @@ struct FmhaFwdSplitKVKernel
+                                  NumTilesM(kargs) +
+                              i_tile_m) *
+                                 kMaxClusterSplits,
+-                        smem_ptr);
 +                        smem_ptr,
 +                        queries);
-+                else
-+                    ClusterCombiner<>::Combine(parts,
-+                                               out,
-+                                               i_m0,
-+                                               i_split,
-+                                               kargs.num_splits,
+                 else
+                     ClusterCombiner<>::Combine(parts,
+                                                out,
+                                                i_m0,
+                                                i_split,
+                                                kargs.num_splits,
+-                                               kargs.nhead_ratio_qk,
+-                                               kargs.hdim_v);
 +                                               num_group_rows,
 +                                               kargs.hdim_v,
 +                                               queries);
-+                return;
-+            }
-+        }
-+        else if constexpr(kClusterCombine)
-         {
-             if(kargs.combine.o_ptr != nullptr)
-             {
-@@ -1814,16 +1937,23 @@ struct FmhaFwdSplitKVKernel
+                 return;
+             }
+         }
+@@ -1814,16 +1879,23 @@ struct FmhaFwdSplitKVKernel
      MakeCombinePartials(const Kargs& kargs, index_t i_nhead, index_t i_batch)
      {
          const long_index_t i_head0 = static_cast<long_index_t>(i_nhead) * kargs.nhead_ratio_qk;
@@ -1240,7 +1114,7 @@ index c015efdf3510..86457244867f 100644
      }
      template <bool Cond = kClusterCombine>
      CK_TILE_DEVICE static std::enable_if_t<Cond, typename ClusterCombiner<>::Output>
-@@ -1831,16 +1961,25 @@ struct FmhaFwdSplitKVKernel
+@@ -1831,16 +1903,25 @@ struct FmhaFwdSplitKVKernel
      {
          using FinalODataType       = FinalODataType_;
          const long_index_t i_head0 = static_cast<long_index_t>(i_nhead) * kargs.nhead_ratio_qk;
@@ -1337,10 +1211,10 @@ index 00f976766f7a..d4e27ed9d6c0 100644
              scale_s,
              smem_ptr,
 diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_problem.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_problem.hpp
-index fc0a3aec3fb8..fd041174e14d 100644
+index a1ab170ad630..5761808ec0ea 100644
 --- a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_problem.hpp
 +++ b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_problem.hpp
-@@ -299,6 +299,7 @@ struct BlockFmhaFwdSplitKVPipelineProblem
+@@ -305,6 +305,7 @@ struct BlockFmhaFwdSplitKVPipelineProblem
      static constexpr bool kIsPagedKV                 = Traits::kIsPagedKV;
      static constexpr bool kHasUnevenSplits           = kIsGroupMode || Traits::kHasUnevenSplits;
      static constexpr bool kMergeNumHeadGroupsSeqLenQ = Traits::kMergeNumHeadGroupsSeqLenQ;
@@ -1349,106 +1223,331 @@ index fc0a3aec3fb8..fd041174e14d 100644
      static constexpr bool kHasSink                   = Traits::kHasSink;
      static constexpr bool kPageShorterThanTile       = Traits::kPageShorterThanTile;
 diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv.hpp
-index b88142fdc551..dbc6dfbb7cc0 100644
+index b88142fdc551..ed77d294f1c9 100644
 --- a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv.hpp
 +++ b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv.hpp
-@@ -100,10 +100,11 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+@@ -13,12 +13,12 @@
+ 
+ namespace ck_tile {
+ 
+-// Split-KV decode on the vectorized-layout paged fp8 KV cache (see VectorizedKVPageNavigator), a
+-// page per K tile, with the gemm_0 warps on N. Two main loops:
++// Split-KV decode on the vectorized-layout paged fp8 or bf16 KV cache (see
++// VectorizedKVPageNavigator), a page per K tile, with the gemm_0 warps on N. Two main loops:
+ // - cooperative (short ranges): the warps share every tile, 16 keys each, with two barriers a
+ //   tile. The softmax runs on gemm_0's result as it is: a warp computes P for its own keys only.
+ //   The warps exchange the row max and the row sum of the tile through LDS, and P reaches gemm_1
+-//   as fp8 (the scores themselves never go to LDS). A warp copies the K of its own keys, so K
++//   in PDataType (the scores themselves never go to LDS). A warp copies the K of its own keys, so K
+ //   takes no barrier. The loop takes one or two tiles (see kWaveSplitMinTiles): the transfers
+ //   of both are issued ahead of it, into an LDS buffer of K and of V each.
+ // - wave split (see RunWaveSplit): every warp runs whole tiles on its own, without barriers.
+@@ -75,9 +75,9 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+ 
+     // fp8 P holds kPScale * p, the e4m3 maximum at p = 1, so p must not exceed 1: o_acc and l
+     // follow the row max, and the softmax takes the scaled scores, so p of the row max is
+-    // exactly 1. l sums p itself and O is divided by kPScale * l.
++    // exactly 1. l sums p itself and O is divided by kPScale * l. bf16 P holds p (kPScale 1).
+     static constexpr bool kFp8P    = std::is_same_v<PDataType, fp8_t>;
+-    static constexpr float kPScale = 448.f;
++    static constexpr float kPScale = kFp8P ? 448.f : 1.f;
+ 
+     // Dynamic Q (see detail::problem_dynamic_q_v): bf16 Q is quantized per row to fp8 ahead of
+     // the loops, and the row's dequant scale joins scale_s on the scores.
+@@ -99,11 +99,16 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+     static constexpr bool kQLoadOnce = true;
      static constexpr bool kKLoadOnce = true;
  
-     static_assert(std::is_same_v<QDataType, fp8_t> && std::is_same_v<KDataType, fp8_t> &&
+-    static_assert(std::is_same_v<QDataType, fp8_t> && std::is_same_v<KDataType, fp8_t> &&
 -                      std::is_same_v<VDataType, fp8_t> && kFp8P && kN0 == 64 && kQKHeaddim == 128 &&
--                      kSubQKHeaddim == kQKHeaddim && kK0 == kQKHeaddim && kN1 == kQKHeaddim &&
--                      kK1 == kN0 && !Problem::kIsGroupMode,
++    static_assert(((std::is_same_v<QDataType, fp8_t> && std::is_same_v<KDataType, fp8_t> &&
++                    std::is_same_v<VDataType, fp8_t> && kFp8P) ||
++                   (std::is_same_v<QDataType, bf16_t> && std::is_same_v<KDataType, bf16_t> &&
++                    std::is_same_v<VDataType, bf16_t> && std::is_same_v<PDataType, bf16_t> &&
++                    !kDynamicQ)) &&
++                      kN0 == 64 && (kQKHeaddim == 64 || kQKHeaddim == 128) &&
+                       kSubQKHeaddim == kQKHeaddim && kK0 == kQKHeaddim && kN1 == kQKHeaddim &&
+                       kK1 == kN0 && !Problem::kIsGroupMode,
 -                  "qr_tdm decode pagedkv: fp8 d128 batch mode, one 64-token page per tile");
-+                      std::is_same_v<VDataType, fp8_t> && kFp8P && kN0 == 64 &&
-+                      (kQKHeaddim == 64 || kQKHeaddim == 128) && kSubQKHeaddim == kQKHeaddim &&
-+                      kK0 == kQKHeaddim && kN1 == kQKHeaddim && kK1 == kN0 &&
-+                      !Problem::kIsGroupMode,
-+                  "qr_tdm decode pagedkv: fp8 d64 or d128 batch mode, one 64-token page per tile");
++                  "qr_tdm decode pagedkv: fp8, or bf16 without dynamic Q, d64 or d128 batch mode, "
++                  "one 64-token page per tile");
      static_assert(kIsVectorizedLayout && kNWarp > 1,
                    "qr_tdm decode pagedkv: vectorized paged kv, the gemm_0 warps on N");
      static_assert(!kHasSink && BiasEnum == BlockAttentionBiasEnum::NO_BIAS && !kHasLogitsSoftCap &&
-@@ -188,6 +189,24 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+@@ -125,6 +130,8 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+     static constexpr index_t kBlockPerCu = Problem::kBlockPerCu != -1 ? Problem::kBlockPerCu : 2;
+ 
+     using Layout = typename Policy::template DecodeLdsLayout<Problem>;
++    // a CU has 320 KiB of LDS: kBlockPerCu workgroups of the arena reside on it
++    static_assert(kBlockPerCu * Layout::kArenaBytes <= 320 * 1024);
+ 
+     // An opaque def of v in its SGPR: placed behind a sched_barrier, it keeps v's users, and so
+     // the wait for v's load, behind the barrier.
+@@ -282,6 +289,67 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+             "qr_tdm decode pagedkv dynamic Q: the Q and S row orders differ");
+     }
+ 
++    // The tile coordinates (row, column) of a lane's thread buffer elements under an encoding of a
++    // warp tile, in buffer order (the Y dimensions row-major).
++    template <typename Encoding>
++    CK_TILE_HOST_DEVICE static constexpr auto LaneElementCoords(index_t lane)
++    {
++        using Detail             = typename Encoding::detail;
++        constexpr index_t kNDimY = Encoding::NDimY;
++        constexpr index_t kSize  = [] {
++            index_t size = 1;
++            for(index_t y = 0; y < kNDimY; ++y)
++                size *= Detail::ys_lengths_[y];
++            return size;
++        }();
++        // the lane is the last P dimension, merged from its R / H dimensions
++        constexpr auto lane_major = Encoding::ps_to_rhss_major_[number<Encoding::NDimP - 1>{}];
++        constexpr auto lane_minor = Encoding::ps_to_rhss_minor_[number<Encoding::NDimP - 1>{}];
++        array<index_t, 2 * kSize> coords{};
++        for(index_t i = 0; i < kSize; ++i)
++        {
++            // the index of every R / H dimension; the other P dimensions (warps) at 0
++            array<array<index_t, Detail::max_ndim_rh_minor_>, Encoding::NDimX + 1> rhs{};
++            for(index_t y = kNDimY - 1, rest = i; 0 <= y; --y)
++            {
++                rhs(Encoding::ys_to_rhs_major_[y])(Encoding::ys_to_rhs_minor_[y]) =
++                    rest % Detail::ys_lengths_[y];
++                rest /= Detail::ys_lengths_[y];
++            }
++            for(index_t k = lane_major.size() - 1, rest = lane; 0 <= k; --k)
++            {
++                const index_t length = Detail::rhs_lengthss_[lane_major[k]][lane_minor[k]];
++                rhs(lane_major[k])(lane_minor[k]) = rest % length;
++                rest /= length;
++            }
++            for(index_t x = 0; x < 2; ++x)
++            {
++                index_t coord = 0;
++                for(index_t h = 0; h < Detail::ndims_rhs_minor_[x + 1]; ++h)
++                    coord = coord * Detail::rhs_lengthss_[x + 1][h] + rhs[x + 1][h];
++                coords(2 * i + x) = coord;
++            }
++        }
++        return coords;
++    }
++
++    // Every lane holds the same elements of a tile in both encodings, in the same buffer order.
++    template <typename EncodingA, typename EncodingB>
++    CK_TILE_HOST_DEVICE static constexpr bool HoldSameElements()
++    {
++        for(index_t lane = 0; lane < get_warp_size(); ++lane)
++        {
++            const auto a = LaneElementCoords<EncodingA>(lane);
++            const auto b = LaneElementCoords<EncodingB>(lane);
++            if(a.size() != b.size())
++                return false;
++            for(index_t i = 0; i < a.size(); ++i)
++                if(a[i] != b[i])
++                    return false;
++        }
++        return true;
++    }
++
+     // -inf on the scores the K tile at k_start must not see: past seqlen_k_end on the last
+     // tile (K has no TDM tail clamp, and a range ends anywhere in the tile) and outside the
+     // mask on edge tiles.
+@@ -313,6 +381,44 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
          }
      }
  
-+    // The row reduction of a tile a lane holds one row of: the lane's elements as a tree, then
-+    // the lanes of the row. block_tile_reduce chains them, one dependent op per element.
-+    template <typename RowTile, typename Tile, typename ReduceFunc>
-+    CK_TILE_DEVICE static RowTile ReduceRow(const Tile& tile, const ReduceFunc& reduce)
++    // The tokens of a V page in LDS past the first `valid` ones, in the token chunks of the
++    // warp's rows of the cooperative loop's V box (MakeVDramTileDistribution): the warp clears
++    // them behind its own transfer of the page.
++    CK_TILE_DEVICE static void ClearVTail(VDataType* v_buf, index_t valid)
 +    {
-+        constexpr index_t n = Tile::get_thread_buffer_size();
-+        static_assert(RowTile::get_thread_buffer_size() == 1 && is_power_of_two_integer(n));
-+        auto buf = tile.get_thread_buffer();
-+        static_for<0, integer_log2_floor(n), 1>{}([&](auto level) {
-+            constexpr index_t half = n >> (level + 1);
-+            static_for<0, half, 1>{}([&](auto i) { buf(i) = reduce(buf[i], buf[i + half]); });
++        using Nav                        = typename Policy::template Page<Problem>;
++        constexpr index_t kChunksPerWarp = Nav::kVRows / kNumWarps;
++        constexpr index_t kChunkBytes    = Nav::kX * sizeof(VDataType);
++        constexpr index_t kWords         = kChunkBytes / sizeof(uint32_t);
++        constexpr auto words_desc = Policy::template MakeVChunkWordsLdsBlockDescriptor<Problem>();
++        auto words_window =
++            make_tile_window(make_tensor_view<address_space_enum::lds>(
++                                 reinterpret_cast<uint32_t*>(v_buf), words_desc),
++                             make_tuple(number<Nav::kHeadDim>{}, number<kWords>{}),
++                             {0, 0},
++                             Policy::template MakeVChunkWordsRegTileDistribution<Problem>());
++        static_for<0, kChunksPerWarp, 1>{}([&](auto i) {
++            const index_t i_chunk = get_warp_id() * kChunksPerWarp + i;
++            // bytes of the chunk that stay
++            const index_t keep =
++                min(max(valid - i_chunk * Nav::kX, 0), Nav::kX) * sizeof(VDataType);
++            if(keep < kChunkBytes)
++            {
++                uint32_t kept[kWords];
++                static_for<0, kWords, 1>{}([&](auto w) {
++                    // bytes of word w that stay, 0 to 4
++                    const index_t n = min(max(keep - w * 4, 0), 4);
++                    kept[w]         = static_cast<uint32_t>((uint64_t{1} << (8 * n)) - 1);
++                });
++                words_window.set_window_origin({i_chunk * Nav::kHeadDim, 0});
++                auto words = load_tile(words_window);
++                static_for<0, decltype(words)::get_thread_buffer_size(), 1>{}(
++                    [&](auto j) { words.get_thread_buffer()(j) &= kept[j % kWords]; });
++                store_tile(words_window, words);
++            }
 +        });
-+        RowTile row;
-+        row.get_thread_buffer()(0) = buf[0];
-+        ReduceRowSync(row, reduce);
-+        return row;
 +    }
 +
-     // Initial row max and row sum (there is no sink, see the static_assert above).
-     template <typename RowTile>
-     CK_TILE_DEVICE static void InitRowMaxSum(RowTile& m, RowTile& l)
-@@ -293,7 +312,8 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
-                                           bool is_last_tile,
-                                           index_t seqlen_k_end)
+     // O / l (a fully masked row, l == 0, gives 0).
+     template <typename OaccTile, typename RowTile>
+     CK_TILE_DEVICE static void NormalizeO(OaccTile& o_acc, const RowTile& l)
+@@ -334,8 +440,8 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+     }
+ 
+     // log2(kPScale): kPScale * p is computed in one step as exp2(s * scale + kLog2PScale - row max)
+-    static constexpr SMPLComputeDataType kLog2PScale = 8.807354922057604f;
+-    static_assert(kPScale == 448.f, "kLog2PScale is log2(kPScale)");
++    static constexpr SMPLComputeDataType kLog2PScale = kFp8P ? 8.807354922057604f : 0.f;
++    static_assert(kPScale == (kFp8P ? 448.f : 1.f), "kLog2PScale is log2(kPScale)");
+ 
+     CK_TILE_HOST_DEVICE static constexpr ck_tile::index_t GetSmemSize()
      {
--        if(is_last_tile)
-+        // a full last tile has nothing past seqlen_k_end: skip the selects, a serial chain
-+        if(is_last_tile && seqlen_k_end < k_start + kN0)
-         {
-             set_tile_if(s_acc, -numeric<SMPLComputeDataType>::infinity(), [&](auto tile_idx) {
-                 return seqlen_k_end <= k_start + tile_idx.at(I1);
-@@ -639,10 +659,8 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
-             // STAGE 3, softmax
-             const auto s = cast_tile<SMPLComputeDataType>(s_acc);
-             {
--                auto m_tile = block_tile_reduce<SMPLComputeDataType>(
--                    s, sequence<1>{}, f_max, -numeric<SMPLComputeDataType>::infinity());
--                ReduceRowSync(m_tile, f_max);
--                m_w = max(m_w, m_tile.get_thread_buffer()[0] * s_scale);
-+                const auto m_tile = ReduceRow<SRowTile>(s, f_max);
-+                m_w               = max(m_w, m_tile.get_thread_buffer()[0] * s_scale);
-             }
-             const SMPLComputeDataType gap = m_w - m_base_w;
-             if(gap > 0)
-@@ -675,9 +693,7 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
-                     min(__builtin_fmaf(s.get_thread_buffer()[i], s_scale, p_bias), kLog2PScale));
-             });
-             {
--                auto l_tile = block_tile_reduce<SMPLComputeDataType>(
--                    p_compute, sequence<1>{}, f_sum, SMPLComputeDataType{0});
--                ReduceRowSync(l_tile, f_sum);
-+                const auto l_tile = ReduceRow<SRowTile>(p_compute, f_sum);
-                 l_w += l_tile.get_thread_buffer()[0];
-             }
+@@ -358,6 +464,10 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+     // tile; shorter ones take the cooperative loop.
+     static constexpr index_t kNumWarps          = Layout::kNumWarps;
+     static constexpr index_t kWaveSplitMinTiles = 3;
++    // The cooperative loop's V box takes a token chunk of the page a row: with a row per warp, a
++    // tile cut short copies through the tail view, which zero-fills the tokens past the end;
++    // otherwise it copies the whole page and the warps clear them (ClearVTail).
++    static constexpr bool kVTailView = Policy::template Page<Problem>::kVRows == kNumWarps;
  
-@@ -1166,9 +1182,7 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
-                 // STAGE 3, softmax on the warp's own keys. The row max of the tile first.
-                 const auto s = cast_tile<SMPLComputeDataType>(s_acc);
-                 {
--                    auto m_warp = block_tile_reduce<SMPLComputeDataType>(
--                        s, sequence<1>{}, f_max, -numeric<SMPLComputeDataType>::infinity());
--                    ReduceRowSync(m_warp, f_max);
-+                    const auto m_warp                  = ReduceRow<SaccRowTileType>(s, f_max);
-                     row_partial.get_thread_buffer()(0) = m_warp.get_thread_buffer()[0] * s_scale;
-                 }
-                 store_tile(max_lds_write_window, row_partial);
-@@ -1215,9 +1229,7 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+     // A row statistic of the block, one partial per warp, at `offset` of that region: the
+     // window a warp stores its own partial through, and the one it loads all of them through
+@@ -728,13 +838,12 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+             const auto v_tile = load_tile(v_lds_read_window);
+             __builtin_amdgcn_sched_barrier(0);
  
-                 // the row sum of the warp's keys, and P as fp8 (rounded once)
+-            // P as fp8 (rounded once): gemm_0's result layout of a warp is gemm_1's A layout
++            // P in PDataType (rounded once): gemm_0's result layout of a warp is gemm_1's A layout
+             const auto p_fp8 = cast_tile<PDataType>(p_compute);
+             auto p_tile      = make_static_distributed_tensor<PDataType>(
+                 make_static_tile_distribution(Gemm1::MakeABlockDistributionEncode()));
+-            static_assert(decltype(p_tile)::get_thread_buffer_size() ==
+-                              decltype(p_fp8)::get_thread_buffer_size() &&
+-                          Gemm1::MIterPerWarp == 1 && Gemm1::KIterPerWarp == 1);
++            static_assert(HoldSameElements<typename SaccTile::StaticTileDistribution::DstrEncode,
++                                           decltype(Gemm1::MakeABlockDistributionEncode())>());
+             static_for<0, decltype(p_tile)::get_thread_buffer_size(), 1>{}(
+                 [&](auto i) { p_tile.get_thread_buffer()(i) = p_fp8.get_thread_buffer()[i]; });
+ 
+@@ -1083,33 +1192,37 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+ 
+             // The V transfer of tile i_tile, from its page at page_off_, into v_buf. On a tile cut
+             // short by the split end each warp copies its kX-token chunk through the tail view,
+-            // which zero-fills the tokens past the end (P is 0 there, but 0 * NaN is not).
++            // which zero-fills the tokens past the end (P is 0 there, but 0 * NaN is not); without
++            // the tail view (kVTailView) the whole page, cleared past the end ahead of gemm_1.
+             const auto issue_v = [&](index_t i_tile, long_index_t page_off_, VDataType* v_buf) {
+                 const index_t tile_start = physical_seqlen_k_start + i_tile * kN0;
+                 const index_t tile_valid = min(max(physical_seqlen_k_end - tile_start, 0), kN0);
+-                if(tile_valid < kN0)
++                if constexpr(kVTailView)
                  {
--                    auto l_warp = block_tile_reduce<SMPLComputeDataType>(
--                        p_compute, sequence<1>{}, f_sum, SMPLComputeDataType{0});
--                    ReduceRowSync(l_warp, f_sum);
-+                    const auto l_warp = ReduceRow<SaccRowTileType>(p_compute, f_sum);
-                     row_partial.get_thread_buffer()(0) = l_warp.get_thread_buffer()[0];
+-                    const index_t v_tail_len =
+-                        min(max(tile_valid - Nav::kX * get_warp_id(), 0), Nav::kX);
+-                    constexpr auto tail_desc =
+-                        Policy::template MakeVTailLdsBlockDescriptor<Problem>();
+-                    auto v_tail_lds_window = make_tile_window(
+-                        make_tensor_view<address_space_enum::lds>(v_buf, tail_desc),
+-                        tail_desc.get_lengths(),
+-                        {0, 0});
+-                    auto v_tail_dram_window =
+-                        make_tile_window(page_nav.make_v_tail_view(page_off_, v_tail_len),
+-                                         tail_desc.get_lengths(),
+-                                         {0, 0},
+-                                         Policy::template MakeVTailDramTileDistribution<Problem>());
+-                    load_tile_tdm(tdm_config_v, v_tail_lds_window, v_tail_dram_window);
++                    if(tile_valid < kN0)
++                    {
++                        const index_t v_tail_len =
++                            min(max(tile_valid - Nav::kX * get_warp_id(), 0), Nav::kX);
++                        constexpr auto tail_desc =
++                            Policy::template MakeVTailLdsBlockDescriptor<Problem>();
++                        auto v_tail_lds_window = make_tile_window(
++                            make_tensor_view<address_space_enum::lds>(v_buf, tail_desc),
++                            tail_desc.get_lengths(),
++                            {0, 0});
++                        auto v_tail_dram_window = make_tile_window(
++                            page_nav.make_v_tail_view(page_off_, v_tail_len),
++                            tail_desc.get_lengths(),
++                            {0, 0},
++                            Policy::template MakeVTailDramTileDistribution<Problem>());
++                        load_tile_tdm(tdm_config_v, v_tail_lds_window, v_tail_dram_window);
++                        return;
++                    }
                  }
-                 store_tile(sum_lds_write_window, row_partial);
+                 else
+-                {
+-                    v_dram_window.set_bottom_tensor_view_data_ptr(page_nav.v_page_at(page_off_));
+-                    v_lds_write_window.set_bottom_tensor_view_data_ptr(v_buf);
+-                    load_tile_tdm(tdm_config_v, v_lds_write_window, v_dram_window);
+-                }
++                    ignore = tile_valid;
++                v_dram_window.set_bottom_tensor_view_data_ptr(page_nav.v_page_at(page_off_));
++                v_lds_write_window.set_bottom_tensor_view_data_ptr(v_buf);
++                load_tile_tdm(tdm_config_v, v_lds_write_window, v_dram_window);
+             };
+             // The first two tiles, K then V of each as in every trip: the waits count on that
+             // order. They are in flight while Q is quantized.
+@@ -1213,7 +1326,7 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+                         __builtin_fmaf(s.get_thread_buffer()[i], s_scale, p_bias), kLog2PScale));
+                 });
+ 
+-                // the row sum of the warp's keys, and P as fp8 (rounded once)
++                // the row sum of the warp's keys, and P in PDataType (rounded once)
+                 {
+                     auto l_warp = block_tile_reduce<SMPLComputeDataType>(
+                         p_compute, sequence<1>{}, f_sum, SMPLComputeDataType{0});
+@@ -1229,6 +1342,13 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
+                     s_wait_tensorcnt<2>();
+                 else
+                     s_wait_tensorcnt<0>();
++                if constexpr(!kVTailView)
++                {
++                    const index_t tile_valid =
++                        min(max(physical_seqlen_k_end - kv_tile_start, 0), kN0);
++                    if(tile_valid < kN0)
++                        ClearVTail(v_read_ptr, tile_valid);
++                }
+                 block_sync_lds();
+ 
+                 {
+diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv_policy.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv_policy.hpp
+index 6ecdaf526631..f176ba72af77 100644
+--- a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv_policy.hpp
++++ b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/block_fmha_pipeline_qr_ks_vs_tdm_decode_pagedkv_policy.hpp
+@@ -445,12 +445,16 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKVPolicy
+                                            typename Shape::Gemm1WarpTile>,
+                              Problem::kBlockSize / get_warp_size()>;
+         using WarpGemm = typename remove_cvref_t<decltype(GetPVBlockGemm<Problem>())>::WarpGemm;
++        // A wave group a warp takes the default scheduler: its operands run over (M, K) and
++        // (N, K), which the KMN loop reads in that order only with one K iteration.
++        constexpr auto kLoopOrder =
++            Shape::kK1 == WarpGemm::kK ? GemmLoopOrder::KMN : GemmLoopOrder::MNK;
+         using BlockGemmPolicy = BlockGemmARegBRegCRegV2CustomPolicy<typename Problem::PDataType,
+                                                                     typename Problem::VDataType,
+                                                                     typename Problem::OaccDataType,
+                                                                     BlockWarps,
+                                                                     WarpGemm,
+-                                                                    GemmLoopOrder::KMN>;
++                                                                    kLoopOrder>;
+         return BlockGemmARegBRegCRegV2<GemmProblem, BlockGemmPolicy>{};
+     }
+ 
+@@ -637,8 +641,6 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKVPolicy
+             max(kSAlignment, kRegionAlignment));
+         static constexpr index_t kArenaBytes =
+             integer_least_multiple(kSOffset + kSBytes, kArenaAlignment);
+-        // a CU has 320 KiB of LDS: two workgroups of the arena reside on it
+-        static_assert(2 * kArenaBytes <= 320 * 1024);
+     };
+ 
+     template <typename Problem>
 diff --git a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/tile_fmha_traits.hpp b/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/tile_fmha_traits.hpp
 index 3b72f6d2d90c..45c15e06fd8b 100644
 --- a/projects/composablekernel/include/ck_tile/ops/fmha/pipeline/tile_fmha_traits.hpp
@@ -1472,10 +1571,10 @@ index 3b72f6d2d90c..45c15e06fd8b 100644
      static constexpr bool kHasSink                   = kHasSink_;
      static constexpr bool kPageShorterThanTile       = kPageShorterThanTile_;
 diff --git a/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd.cpp b/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd.cpp
-index a0737d925c4b..dc06944d53a2 100644
+index bac5635841bd..e30dd1b3d49e 100644
 --- a/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd.cpp
 +++ b/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd.cpp
-@@ -4017,6 +4017,13 @@ struct VectorizedKVCase
+@@ -4239,6 +4239,13 @@ struct VectorizedKVCase
      int cluster_splits = -1;
      // the splits the launch takes, when not num_splits; -1: not checked
      int splits_taken = -1;
@@ -1484,12 +1583,12 @@ index a0737d925c4b..dc06944d53a2 100644
 +    int seqlen_q       = 1;
 +    bool i_perm        = true;
 +    bool o_perm        = true;
-+    std::string qscale = "pt"; // pt | dynq
++    std::string qscale = "pt"; // pt | dynq, n on bf16
 +    fmha_fwd_dynq_options dynq{};
  };
  
  // The cluster_splits the api printed for the first launch; -1 without one.
-@@ -4059,6 +4066,48 @@ static Case With(Case c, Edit&& edit)
+@@ -4281,6 +4288,48 @@ static Case With(Case c, Edit&& edit)
      return c;
  }
  
@@ -1516,7 +1615,7 @@ index a0737d925c4b..dc06944d53a2 100644
 +                                           int num_splits,
 +                                           std::string mask)
 +{
-+    auto c = VectorizedKV((hdim == 64 ? "d64_" : "") + std::move(name),
++    auto c     = VectorizedKV((hdim == 64 ? "d64_" : "") + std::move(name),
 +                          batch,
 +                          2,
 +                          std::move(seqlen_k),
@@ -1529,7 +1628,7 @@ index a0737d925c4b..dc06944d53a2 100644
 +    return c;
 +}
 +
-+// the tile of the fp8bf16 decode instances
++// the tile of the fp8bf16 decode instances, and of the bf16 d64 ones
 +static std::string Fp8Bf16DecodeTile(int hdim)
 +{
 +    return hdim == 64 ? "_b16x64x64x64x64x64_" : "_b16x64x128x128x64x128_";
@@ -1538,16 +1637,16 @@ index a0737d925c4b..dc06944d53a2 100644
  static std::vector<VectorizedKVCase> VectorizedKVCases()
  {
      const std::string no_mask = "0";
-@@ -4074,7 +4123,7 @@ static std::vector<VectorizedKVCase> VectorizedKVCases()
+@@ -4296,7 +4345,7 @@ static std::vector<VectorizedKVCase> VectorizedKVCases()
      const auto fault       = [](auto& c) { c.kv.bt_fill = "fault"; };
      const auto diff_linear = [](auto& c) { c.kv.diff_linear = true; };
      const auto clusters    = [](int n) { return [n](auto& c) { c.cluster_splits = n; }; };
 -    return {
-+    auto cases = WithD64(std::vector<VectorizedKVCase>{
++    auto cases             = WithD64(std::vector<VectorizedKVCase>{
          // one sequence: 129 over 3 splits ends a split inside the last page, 2080 ends a tile at
          // 32 keys, 3000 starts the window mid page, ctx 1 over 32 splits leaves 31 empty
          VectorizedKV("ctx1_ns1", 1, 1, {1}, 1, no_mask),
-@@ -4171,7 +4220,255 @@ static std::vector<VectorizedKVCase> VectorizedKVCases()
+@@ -4393,7 +4442,268 @@ static std::vector<VectorizedKVCase> VectorizedKVCases()
               }),
          With(VectorizedKV("gqa34_hk2_ns0_swa", 2, 2, {5000, 9000}, 0, swa),
               [](auto& c) { c.nhead = 68; }),
@@ -1556,14 +1655,14 @@ index a0737d925c4b..dc06944d53a2 100644
 +    const auto d64 = [](auto& c) { c.hdim = 64; };
 +    for(int b : {16, 64})
 +        for(const auto& [mask_name, mask] : {std::pair{"swa", swa}, std::pair{"full", no_mask}})
-+            cases.push_back(With(VectorizedKV("d64_hk2_b" + std::to_string(b) + "_ctx8192_ns0_" +
-+                                                  mask_name,
-+                                              b,
-+                                              2,
-+                                              std::vector<int>(b, 8192),
-+                                              0,
-+                                              mask),
-+                                 d64));
++            cases.push_back(
++                With(VectorizedKV("d64_hk2_b" + std::to_string(b) + "_ctx8192_ns0_" + mask_name,
++                                  b,
++                                  2,
++                                  std::vector<int>(b, 8192),
++                                  0,
++                                  mask),
++                     d64));
 +    // Speculative decoding's verify: seqlen_q tokens a sequence, causal from the bottom right (row
 +    // s sees keys up to seqlen_k - seqlen_q + s). Up to a 16-row tile of them, the decode instances
 +    // merge the q heads of a kv head into the rows (h * seqlen_q + s), each row on the mask of its
@@ -1579,7 +1678,7 @@ index a0737d925c4b..dc06944d53a2 100644
 +        c.qscale          = "dynq";
 +        c.dynq.q_fill     = "range";
 +        c.dynq.zero_heads = {3};
-+    };
+     };
 +    const auto dynq = [](auto& c) { c.qscale = "dynq"; };
 +    for(int hdim : {64, 128})
 +    {
@@ -1639,12 +1738,11 @@ index a0737d925c4b..dc06944d53a2 100644
 +            c.lse            = false;
 +            c.cluster_splits = cluster_splits;
 +        };
-     };
++    };
 +    for(int hdim : {64, 128})
 +    {
-+        cases.push_back(
-+            With(multi_q("sq8_hk2_ctx70_ns1_causal_nolse", hdim, 8, 16, 1, {70}, 1, causal),
-+                 nolse(1)));
++        cases.push_back(With(
++            multi_q("sq8_hk2_ctx70_ns1_causal_nolse", hdim, 8, 16, 1, {70}, 1, causal), nolse(1)));
 +        cases.push_back(
 +            With(multi_q("sq3_h12_hk2_ctx70_ns1_causal_nolse", hdim, 3, 12, 1, {70}, 1, causal),
 +                 [&](auto& c) {
@@ -1800,10 +1898,33 @@ index a0737d925c4b..dc06944d53a2 100644
 +                 }));
 +    }
 +    return cases;
++}
++
++// The d64 cases on bf16 Q, K and V, without descales (bf16 decodes d64 only, without dynamic Q)
++static std::vector<VectorizedKVCase> Bf16VectorizedKVCases()
++{
++    std::vector<VectorizedKVCase> cases;
++    for(auto c : VectorizedKVCases())
++    {
++        if(c.hdim != 64 || c.qscale != "pt")
++            continue;
++        c.qscale = "n";
++        cases.push_back(std::move(c));
++    }
++    return cases;
  }
  
  class SplitKVVectorizedKV : public TestWithParam<VectorizedKVCase>
-@@ -4200,31 +4497,31 @@ TEST_P(SplitKVVectorizedKV, DataTypeConfig)
+@@ -4406,6 +4716,8 @@ INSTANTIATE_TEST_SUITE_P(TestCkTileFmhaFwd,
+                          SplitKVVectorizedKV,
+                          ValuesIn(std::is_same_v<DataTypeConfig, FmhaFwdFp8Bf16>
+                                       ? VectorizedKVCases()
++                                  : std::is_same_v<DataTypeConfig, FmhaFwdBf16>
++                                      ? Bf16VectorizedKVCases()
+                                       : std::vector<VectorizedKVCase>{}),
+                          [](const auto& test_info) { return test_info.param.name; });
+ 
+@@ -4422,34 +4734,36 @@ TEST_P(SplitKVVectorizedKV, DataTypeConfig)
          c.batch,
          c.nhead,
          c.nhead_k,
@@ -1857,8 +1978,14 @@ index a0737d925c4b..dc06944d53a2 100644
 +        c.qscale,
          true, // is_rotary_interleaved
          c.num_splits,
-         "3",
-@@ -4239,12 +4536,16 @@ TEST_P(SplitKVVectorizedKV, DataTypeConfig)
+-        "3",
++        // bf16: integers in [-3, 3]; its whole range ("3") would overflow the scores, and values
++        // in [0, 1) would leave the softmax too flat to tell the rows apart
++        std::is_same_v<DataTypeConfig, FmhaFwdBf16> ? "ui" : "3",
+         static_cast<uint32_t>(ck_tile::EnvValue(CK_TILE_ENV(CK_TILE_TEST_SEED))),
+         1, // do_validation
+         0, // init_sink
+@@ -4461,19 +4775,24 @@ TEST_P(SplitKVVectorizedKV, DataTypeConfig)
          c.kv,
          // every case is also replayed from a HIP graph of a few calls: the splits of a tile are
          // a workgroup cluster, which the capture has to keep
@@ -1871,14 +1998,23 @@ index a0737d925c4b..dc06944d53a2 100644
 -    EXPECT_NE(out.find("_b16x64x128x128x64x128_"), std::string::npos) << out;
 -    EXPECT_NE(out.find("_pagedkv_nsink_pertensor_vectorized"), std::string::npos) << out;
 +    EXPECT_NE(out.find(Fp8Bf16DecodeTile(c.hdim)), std::string::npos) << out;
-+    EXPECT_NE(out.find("_pagedkv_nsink_" + std::string(c.qscale == "dynq" ? "dynq" : "pertensor") +
-+                       "_vectorized"),
-+              std::string::npos)
-+        << out;
++    // the descales in the kernel names: none on bf16
++    const std::string qscale_name = c.qscale == "dynq" ? "_dynq"
++                                    : c.qscale == "pt" ? "_pertensor"
++                                                       : "";
++    EXPECT_NE(out.find("_pagedkv_nsink" + qscale_name + "_vectorized"), std::string::npos) << out;
      if(0 <= c.cluster_splits && HasFullCluster())
          EXPECT_EQ(PrintedClusterSplits(out), c.cluster_splits) << out;
      if(0 <= c.splits_taken && HasFullCluster())
-@@ -4424,12 +4725,12 @@ static std::vector<VectorizedKVRejectCase> VectorizedKVRejectCases()
+         EXPECT_EQ(PrintedSplitsTaken(out), c.splits_taken) << out;
+     if(c.kv.diff_linear)
+     {
+-        EXPECT_NE(out.find("_npagedkv_nsink_pertensor, "), std::string::npos) << out;
++        EXPECT_NE(out.find("_npagedkv_nsink" + qscale_name + ", "), std::string::npos) << out;
+         // equal, or up to the rounding of P: the paged instances take a main loop of their own
+         EXPECT_TRUE(out.find("vectorized_diff:same") != std::string::npos ||
+                     out.find("vectorized_diff:close") != std::string::npos)
+@@ -4646,12 +4965,12 @@ static std::vector<VectorizedKVRejectCase> VectorizedKVRejectCases()
      // instances, R14 leaves out a descale the kernel would read
      return {
          {"R1_fp16", [](auto& traits, auto&) { traits.data_type = "fp16"; }},
@@ -1896,7 +2032,7 @@ index a0737d925c4b..dc06944d53a2 100644
           }},
          {"R3_group", [](auto& traits, auto&) { traits.is_group_mode = true; }},
          {"R4_sink", [](auto& traits, auto&) { traits.has_sink = true; }},
-@@ -4498,6 +4799,7 @@ struct DynQCase
+@@ -4720,6 +5039,7 @@ struct DynQCase
      bool lse           = true;
      float p_drop       = 0.0f;
      int cluster_splits = -1; // see VectorizedKVCase
@@ -1904,7 +2040,7 @@ index a0737d925c4b..dc06944d53a2 100644
  };
  
  static DynQCase DynQ(std::string name,
-@@ -4529,7 +4831,7 @@ static std::vector<DynQCase> DynQCases()
+@@ -4751,7 +5071,7 @@ static std::vector<DynQCase> DynQCases()
          c.dynq.k_descale = 0.25f;
          c.dynq.diff_pt   = true;
      };
@@ -1913,7 +2049,7 @@ index a0737d925c4b..dc06944d53a2 100644
          // linear K/V: one split (still on the split-kv kernel), a partial last tile, an unpadded
          // seqlen_k (2048), 32 splits
          DynQ("lin_ctx1_ns1", 1, 1, {1}, 1, no_mask, false),
-@@ -4568,7 +4870,7 @@ static std::vector<DynQCase> DynQCases()
+@@ -4790,7 +5110,7 @@ static std::vector<DynQCase> DynQCases()
          With(DynQ("lin_ctx1000_nsauto_dropout", 1, 1, {1000}, 0, no_mask, false),
               [](auto& c) { c.p_drop = 0.1f; }),
          DynQ("v5_ctx1000_nsauto", 1, 1, {1000}, 0, no_mask, true),
@@ -1922,7 +2058,7 @@ index a0737d925c4b..dc06944d53a2 100644
  }
  
  class SplitKVDynQ : public TestWithParam<DynQCase>
-@@ -4603,8 +4905,8 @@ TEST_P(SplitKVDynQ, DataTypeConfig)
+@@ -4825,8 +5145,8 @@ TEST_P(SplitKVDynQ, DataTypeConfig)
          c.nhead_k,
          {1},
          c.seqlen_k,
@@ -1933,7 +2069,7 @@ index a0737d925c4b..dc06944d53a2 100644
          0,     // seqlen_knew
          {-1},  // seqlen_qpads
          {-1},  // seqlen_kpads
-@@ -4643,7 +4945,9 @@ TEST_P(SplitKVDynQ, DataTypeConfig)
+@@ -4865,7 +5185,9 @@ TEST_P(SplitKVDynQ, DataTypeConfig)
      const std::string out = testing::internal::GetCapturedStdout();
      ASSERT_EQ(result, fwd_result::success) << out;
      // the dynamic Q instance ran, through the split-kv api even with one split
@@ -1944,7 +2080,7 @@ index a0737d925c4b..dc06944d53a2 100644
                std::string::npos)
          << out;
      const std::string kernel_tail = c.vectorized ? "_nsink_dynq_vectorized, " : "_nsink_dynq, ";
-@@ -5092,6 +5396,28 @@ TEST_P(SplitKVFp8Vectorized, LargeScores)
+@@ -5314,6 +5636,28 @@ TEST_P(SplitKVFp8Vectorized, LargeScores)
  
  #endif // CK_TILE_FMHA_FWD_SPLITKV_API
  
@@ -1974,31 +2110,53 @@ index a0737d925c4b..dc06944d53a2 100644
  
  class AppendKV : public TestWithParam<std::tuple<std::tuple<int, int>,
 diff --git a/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd_codegen.py b/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd_codegen.py
-index 6acaee6f5649..27dd2660ed04 100644
+index 9ed52bb0ceaf..d2906572e892 100644
 --- a/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd_codegen.py
 +++ b/projects/composablekernel/test/ck_tile/fmha/test_fmha_fwd_codegen.py
-@@ -4003,13 +4003,17 @@ class SplitKVDecodeDispatch(unittest.TestCase):
+@@ -4230,13 +4230,20 @@ class SplitKVDecodeDispatch(unittest.TestCase):
              ),
          )
          self.assertEqual(
 -            sum(k.F_pipeline.tag == "qr_tdm_decode_pagedkv" for k in kernels), 4
-+            sum(k.F_pipeline.tag == "qr_tdm_decode_pagedkv" for k in kernels), 8
++            sum(k.F_pipeline.tag == "qr_tdm_decode_pagedkv" for k in kernels), 10
          )
++
++        # fp8bf16 also decodes d64 (muse); bf16 decodes vectorized pages at d64 only, and
++        # its pingpong (as fp16's) is d128 only
++        def own_tile_hdims(kernel):
++            if kernel.F_dtype == "fp8bf16":
++                return (64, 128)
++            return (64,) if kernel.F_pipeline.tag == "qr_tdm_decode_pagedkv" else (128,)
++
          for kernel in pingpong:
              self.assertEqual(kernel.F_tile.F_pipeline_tag, kernel.F_pipeline.tag)
 -            self.assertEqual(
 -                (kernel.F_hdim, kernel.F_mode, kernel.F_tile.F_bm0), (128, "batch", 16)
-+            # fp8bf16 also decodes d64 (muse); fp16 / bf16 d128 only
-+            self.assertIn(
-+                kernel.F_hdim,
-+                (64, 128) if kernel.F_dtype == "fp8bf16" else (128,),
-+                kernel.filename,
-             )
+-            )
++            self.assertIn(kernel.F_hdim, own_tile_hdims(kernel), kernel.filename)
 +            self.assertEqual((kernel.F_mode, kernel.F_tile.F_bm0), ("batch", 16))
              self.assertEqual(
                  (
                      kernel.F_pipeline.F_sink,
-@@ -4041,7 +4045,12 @@ class SplitKVDecodeDispatch(unittest.TestCase):
+@@ -4246,10 +4253,13 @@ class SplitKVDecodeDispatch(unittest.TestCase):
+                 ("f", "no", "f"),
+                 kernel.filename,
+             )
+-            if kernel.F_dtype == "fp8bf16":
+-                # fp8bf16 has no other d128 split-KV tile: larger head groups take
+-                # several 16-row tiles, and the paged instances are the decode
+-                # pipeline's.
++            if (
++                kernel.F_dtype == "fp8bf16"
++                or kernel.F_pipeline.tag == "qr_tdm_decode_pagedkv"
++            ):
++                # fp8bf16 has no other d128 split-KV tile, and the vectorized pages no
++                # other pipeline: larger head groups take several 16-row tiles, and the
++                # paged instances are the decode pipeline's.
+                 self.assertNotIn(
+                     "<= 16", str(kernel.F_tile.F_constraint), kernel.filename
+                 )
+@@ -4268,7 +4278,11 @@ class SplitKVDecodeDispatch(unittest.TestCase):
              first_b64 = min(i for i, tag, bm0 in d128 if tag == "qr_tdm" and bm0 == 64)
              self.assertLess(last_pingpong, first_b64, dtype)
          self.assertFalse(
@@ -2006,8 +2164,7 @@ index 6acaee6f5649..27dd2660ed04 100644
 +            [
 +                k
 +                for k in kernels
-+                if k.F_tile.F_bm0 == 16
-+                and k.F_hdim not in ((64, 128) if k.F_dtype == "fp8bf16" else (128,))
++                if k.F_tile.F_bm0 == 16 and k.F_hdim not in own_tile_hdims(k)
 +            ]
          )
          for receipt in (2, 100, 200, 600):

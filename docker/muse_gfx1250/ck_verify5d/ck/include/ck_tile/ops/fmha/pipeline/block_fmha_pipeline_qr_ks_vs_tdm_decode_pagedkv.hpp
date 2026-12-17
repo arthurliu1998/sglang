@@ -13,12 +13,12 @@
 
 namespace ck_tile {
 
-// Split-KV decode on the vectorized-layout paged fp8 KV cache (see VectorizedKVPageNavigator), a
-// page per K tile, with the gemm_0 warps on N. Two main loops:
+// Split-KV decode on the vectorized-layout paged fp8 or bf16 KV cache (see
+// VectorizedKVPageNavigator), a page per K tile, with the gemm_0 warps on N. Two main loops:
 // - cooperative (short ranges): the warps share every tile, 16 keys each, with two barriers a
 //   tile. The softmax runs on gemm_0's result as it is: a warp computes P for its own keys only.
 //   The warps exchange the row max and the row sum of the tile through LDS, and P reaches gemm_1
-//   as fp8 (the scores themselves never go to LDS). A warp copies the K of its own keys, so K
+//   in PDataType (the scores themselves never go to LDS). A warp copies the K of its own keys, so K
 //   takes no barrier. The loop takes one or two tiles (see kWaveSplitMinTiles): the transfers
 //   of both are issued ahead of it, into an LDS buffer of K and of V each.
 // - wave split (see RunWaveSplit): every warp runs whole tiles on its own, without barriers.
@@ -75,9 +75,9 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
 
     // fp8 P holds kPScale * p, the e4m3 maximum at p = 1, so p must not exceed 1: o_acc and l
     // follow the row max, and the softmax takes the scaled scores, so p of the row max is
-    // exactly 1. l sums p itself and O is divided by kPScale * l.
+    // exactly 1. l sums p itself and O is divided by kPScale * l. bf16 P holds p (kPScale 1).
     static constexpr bool kFp8P    = std::is_same_v<PDataType, fp8_t>;
-    static constexpr float kPScale = 448.f;
+    static constexpr float kPScale = kFp8P ? 448.f : 1.f;
 
     // Dynamic Q (see detail::problem_dynamic_q_v): bf16 Q is quantized per row to fp8 ahead of
     // the loops, and the row's dequant scale joins scale_s on the scores.
@@ -99,12 +99,16 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
     static constexpr bool kQLoadOnce = true;
     static constexpr bool kKLoadOnce = true;
 
-    static_assert(std::is_same_v<QDataType, fp8_t> && std::is_same_v<KDataType, fp8_t> &&
-                      std::is_same_v<VDataType, fp8_t> && kFp8P && kN0 == 64 &&
-                      (kQKHeaddim == 64 || kQKHeaddim == 128) && kSubQKHeaddim == kQKHeaddim &&
-                      kK0 == kQKHeaddim && kN1 == kQKHeaddim && kK1 == kN0 &&
-                      !Problem::kIsGroupMode,
-                  "qr_tdm decode pagedkv: fp8 d64 or d128 batch mode, one 64-token page per tile");
+    static_assert(((std::is_same_v<QDataType, fp8_t> && std::is_same_v<KDataType, fp8_t> &&
+                    std::is_same_v<VDataType, fp8_t> && kFp8P) ||
+                   (std::is_same_v<QDataType, bf16_t> && std::is_same_v<KDataType, bf16_t> &&
+                    std::is_same_v<VDataType, bf16_t> && std::is_same_v<PDataType, bf16_t> &&
+                    !kDynamicQ)) &&
+                      kN0 == 64 && (kQKHeaddim == 64 || kQKHeaddim == 128) &&
+                      kSubQKHeaddim == kQKHeaddim && kK0 == kQKHeaddim && kN1 == kQKHeaddim &&
+                      kK1 == kN0 && !Problem::kIsGroupMode,
+                  "qr_tdm decode pagedkv: fp8, or bf16 without dynamic Q, d64 or d128 batch mode, "
+                  "one 64-token page per tile");
     static_assert(kIsVectorizedLayout && kNWarp > 1,
                   "qr_tdm decode pagedkv: vectorized paged kv, the gemm_0 warps on N");
     static_assert(!kHasSink && BiasEnum == BlockAttentionBiasEnum::NO_BIAS && !kHasLogitsSoftCap &&
@@ -126,6 +130,8 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
     static constexpr index_t kBlockPerCu = Problem::kBlockPerCu != -1 ? Problem::kBlockPerCu : 2;
 
     using Layout = typename Policy::template DecodeLdsLayout<Problem>;
+    // a CU has 320 KiB of LDS: kBlockPerCu workgroups of the arena reside on it
+    static_assert(kBlockPerCu * Layout::kArenaBytes <= 320 * 1024);
 
     // An opaque def of v in its SGPR: placed behind a sched_barrier, it keeps v's users, and so
     // the wait for v's load, behind the barrier.
@@ -187,24 +193,6 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
         {
             block_tile_reduce_sync(tensor, reduce, bool_constant<false>{});
         }
-    }
-
-    // The row reduction of a tile a lane holds one row of: the lane's elements as a tree, then
-    // the lanes of the row. block_tile_reduce chains them, one dependent op per element.
-    template <typename RowTile, typename Tile, typename ReduceFunc>
-    CK_TILE_DEVICE static RowTile ReduceRow(const Tile& tile, const ReduceFunc& reduce)
-    {
-        constexpr index_t n = Tile::get_thread_buffer_size();
-        static_assert(RowTile::get_thread_buffer_size() == 1 && is_power_of_two_integer(n));
-        auto buf = tile.get_thread_buffer();
-        static_for<0, integer_log2_floor(n), 1>{}([&](auto level) {
-            constexpr index_t half = n >> (level + 1);
-            static_for<0, half, 1>{}([&](auto i) { buf(i) = reduce(buf[i], buf[i + half]); });
-        });
-        RowTile row;
-        row.get_thread_buffer()(0) = buf[0];
-        ReduceRowSync(row, reduce);
-        return row;
     }
 
     // Initial row max and row sum (there is no sink, see the static_assert above).
@@ -301,6 +289,67 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
             "qr_tdm decode pagedkv dynamic Q: the Q and S row orders differ");
     }
 
+    // The tile coordinates (row, column) of a lane's thread buffer elements under an encoding of a
+    // warp tile, in buffer order (the Y dimensions row-major).
+    template <typename Encoding>
+    CK_TILE_HOST_DEVICE static constexpr auto LaneElementCoords(index_t lane)
+    {
+        using Detail             = typename Encoding::detail;
+        constexpr index_t kNDimY = Encoding::NDimY;
+        constexpr index_t kSize  = [] {
+            index_t size = 1;
+            for(index_t y = 0; y < kNDimY; ++y)
+                size *= Detail::ys_lengths_[y];
+            return size;
+        }();
+        // the lane is the last P dimension, merged from its R / H dimensions
+        constexpr auto lane_major = Encoding::ps_to_rhss_major_[number<Encoding::NDimP - 1>{}];
+        constexpr auto lane_minor = Encoding::ps_to_rhss_minor_[number<Encoding::NDimP - 1>{}];
+        array<index_t, 2 * kSize> coords{};
+        for(index_t i = 0; i < kSize; ++i)
+        {
+            // the index of every R / H dimension; the other P dimensions (warps) at 0
+            array<array<index_t, Detail::max_ndim_rh_minor_>, Encoding::NDimX + 1> rhs{};
+            for(index_t y = kNDimY - 1, rest = i; 0 <= y; --y)
+            {
+                rhs(Encoding::ys_to_rhs_major_[y])(Encoding::ys_to_rhs_minor_[y]) =
+                    rest % Detail::ys_lengths_[y];
+                rest /= Detail::ys_lengths_[y];
+            }
+            for(index_t k = lane_major.size() - 1, rest = lane; 0 <= k; --k)
+            {
+                const index_t length = Detail::rhs_lengthss_[lane_major[k]][lane_minor[k]];
+                rhs(lane_major[k])(lane_minor[k]) = rest % length;
+                rest /= length;
+            }
+            for(index_t x = 0; x < 2; ++x)
+            {
+                index_t coord = 0;
+                for(index_t h = 0; h < Detail::ndims_rhs_minor_[x + 1]; ++h)
+                    coord = coord * Detail::rhs_lengthss_[x + 1][h] + rhs[x + 1][h];
+                coords(2 * i + x) = coord;
+            }
+        }
+        return coords;
+    }
+
+    // Every lane holds the same elements of a tile in both encodings, in the same buffer order.
+    template <typename EncodingA, typename EncodingB>
+    CK_TILE_HOST_DEVICE static constexpr bool HoldSameElements()
+    {
+        for(index_t lane = 0; lane < get_warp_size(); ++lane)
+        {
+            const auto a = LaneElementCoords<EncodingA>(lane);
+            const auto b = LaneElementCoords<EncodingB>(lane);
+            if(a.size() != b.size())
+                return false;
+            for(index_t i = 0; i < a.size(); ++i)
+                if(a[i] != b[i])
+                    return false;
+        }
+        return true;
+    }
+
     // -inf on the scores the K tile at k_start must not see: past seqlen_k_end on the last
     // tile (K has no TDM tail clamp, and a range ends anywhere in the tile) and outside the
     // mask on edge tiles.
@@ -312,8 +361,7 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
                                           bool is_last_tile,
                                           index_t seqlen_k_end)
     {
-        // a full last tile has nothing past seqlen_k_end: skip the selects, a serial chain
-        if(is_last_tile && seqlen_k_end < k_start + kN0)
+        if(is_last_tile)
         {
             set_tile_if(s_acc, -numeric<SMPLComputeDataType>::infinity(), [&](auto tile_idx) {
                 return seqlen_k_end <= k_start + tile_idx.at(I1);
@@ -331,6 +379,44 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
                 });
             }
         }
+    }
+
+    // The tokens of a V page in LDS past the first `valid` ones, in the token chunks of the
+    // warp's rows of the cooperative loop's V box (MakeVDramTileDistribution): the warp clears
+    // them behind its own transfer of the page.
+    CK_TILE_DEVICE static void ClearVTail(VDataType* v_buf, index_t valid)
+    {
+        using Nav                        = typename Policy::template Page<Problem>;
+        constexpr index_t kChunksPerWarp = Nav::kVRows / kNumWarps;
+        constexpr index_t kChunkBytes    = Nav::kX * sizeof(VDataType);
+        constexpr index_t kWords         = kChunkBytes / sizeof(uint32_t);
+        constexpr auto words_desc = Policy::template MakeVChunkWordsLdsBlockDescriptor<Problem>();
+        auto words_window =
+            make_tile_window(make_tensor_view<address_space_enum::lds>(
+                                 reinterpret_cast<uint32_t*>(v_buf), words_desc),
+                             make_tuple(number<Nav::kHeadDim>{}, number<kWords>{}),
+                             {0, 0},
+                             Policy::template MakeVChunkWordsRegTileDistribution<Problem>());
+        static_for<0, kChunksPerWarp, 1>{}([&](auto i) {
+            const index_t i_chunk = get_warp_id() * kChunksPerWarp + i;
+            // bytes of the chunk that stay
+            const index_t keep =
+                min(max(valid - i_chunk * Nav::kX, 0), Nav::kX) * sizeof(VDataType);
+            if(keep < kChunkBytes)
+            {
+                uint32_t kept[kWords];
+                static_for<0, kWords, 1>{}([&](auto w) {
+                    // bytes of word w that stay, 0 to 4
+                    const index_t n = min(max(keep - w * 4, 0), 4);
+                    kept[w]         = static_cast<uint32_t>((uint64_t{1} << (8 * n)) - 1);
+                });
+                words_window.set_window_origin({i_chunk * Nav::kHeadDim, 0});
+                auto words = load_tile(words_window);
+                static_for<0, decltype(words)::get_thread_buffer_size(), 1>{}(
+                    [&](auto j) { words.get_thread_buffer()(j) &= kept[j % kWords]; });
+                store_tile(words_window, words);
+            }
+        });
     }
 
     // O / l (a fully masked row, l == 0, gives 0).
@@ -354,8 +440,8 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
     }
 
     // log2(kPScale): kPScale * p is computed in one step as exp2(s * scale + kLog2PScale - row max)
-    static constexpr SMPLComputeDataType kLog2PScale = 8.807354922057604f;
-    static_assert(kPScale == 448.f, "kLog2PScale is log2(kPScale)");
+    static constexpr SMPLComputeDataType kLog2PScale = kFp8P ? 8.807354922057604f : 0.f;
+    static_assert(kPScale == (kFp8P ? 448.f : 1.f), "kLog2PScale is log2(kPScale)");
 
     CK_TILE_HOST_DEVICE static constexpr ck_tile::index_t GetSmemSize()
     {
@@ -378,6 +464,10 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
     // tile; shorter ones take the cooperative loop.
     static constexpr index_t kNumWarps          = Layout::kNumWarps;
     static constexpr index_t kWaveSplitMinTiles = 3;
+    // The cooperative loop's V box takes a token chunk of the page a row: with a row per warp, a
+    // tile cut short copies through the tail view, which zero-fills the tokens past the end;
+    // otherwise it copies the whole page and the warps clear them (ClearVTail).
+    static constexpr bool kVTailView = Policy::template Page<Problem>::kVRows == kNumWarps;
 
     // A row statistic of the block, one partial per warp, at `offset` of that region: the
     // window a warp stores its own partial through, and the one it loads all of them through
@@ -659,8 +749,10 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
             // STAGE 3, softmax
             const auto s = cast_tile<SMPLComputeDataType>(s_acc);
             {
-                const auto m_tile = ReduceRow<SRowTile>(s, f_max);
-                m_w               = max(m_w, m_tile.get_thread_buffer()[0] * s_scale);
+                auto m_tile = block_tile_reduce<SMPLComputeDataType>(
+                    s, sequence<1>{}, f_max, -numeric<SMPLComputeDataType>::infinity());
+                ReduceRowSync(m_tile, f_max);
+                m_w = max(m_w, m_tile.get_thread_buffer()[0] * s_scale);
             }
             const SMPLComputeDataType gap = m_w - m_base_w;
             if(gap > 0)
@@ -693,7 +785,9 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
                     min(__builtin_fmaf(s.get_thread_buffer()[i], s_scale, p_bias), kLog2PScale));
             });
             {
-                const auto l_tile = ReduceRow<SRowTile>(p_compute, f_sum);
+                auto l_tile = block_tile_reduce<SMPLComputeDataType>(
+                    p_compute, sequence<1>{}, f_sum, SMPLComputeDataType{0});
+                ReduceRowSync(l_tile, f_sum);
                 l_w += l_tile.get_thread_buffer()[0];
             }
 
@@ -744,13 +838,12 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
             const auto v_tile = load_tile(v_lds_read_window);
             __builtin_amdgcn_sched_barrier(0);
 
-            // P as fp8 (rounded once): gemm_0's result layout of a warp is gemm_1's A layout
+            // P in PDataType (rounded once): gemm_0's result layout of a warp is gemm_1's A layout
             const auto p_fp8 = cast_tile<PDataType>(p_compute);
             auto p_tile      = make_static_distributed_tensor<PDataType>(
                 make_static_tile_distribution(Gemm1::MakeABlockDistributionEncode()));
-            static_assert(decltype(p_tile)::get_thread_buffer_size() ==
-                              decltype(p_fp8)::get_thread_buffer_size() &&
-                          Gemm1::MIterPerWarp == 1 && Gemm1::KIterPerWarp == 1);
+            static_assert(HoldSameElements<typename SaccTile::StaticTileDistribution::DstrEncode,
+                                           decltype(Gemm1::MakeABlockDistributionEncode())>());
             static_for<0, decltype(p_tile)::get_thread_buffer_size(), 1>{}(
                 [&](auto i) { p_tile.get_thread_buffer()(i) = p_fp8.get_thread_buffer()[i]; });
 
@@ -1099,33 +1192,37 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
 
             // The V transfer of tile i_tile, from its page at page_off_, into v_buf. On a tile cut
             // short by the split end each warp copies its kX-token chunk through the tail view,
-            // which zero-fills the tokens past the end (P is 0 there, but 0 * NaN is not).
+            // which zero-fills the tokens past the end (P is 0 there, but 0 * NaN is not); without
+            // the tail view (kVTailView) the whole page, cleared past the end ahead of gemm_1.
             const auto issue_v = [&](index_t i_tile, long_index_t page_off_, VDataType* v_buf) {
                 const index_t tile_start = physical_seqlen_k_start + i_tile * kN0;
                 const index_t tile_valid = min(max(physical_seqlen_k_end - tile_start, 0), kN0);
-                if(tile_valid < kN0)
+                if constexpr(kVTailView)
                 {
-                    const index_t v_tail_len =
-                        min(max(tile_valid - Nav::kX * get_warp_id(), 0), Nav::kX);
-                    constexpr auto tail_desc =
-                        Policy::template MakeVTailLdsBlockDescriptor<Problem>();
-                    auto v_tail_lds_window = make_tile_window(
-                        make_tensor_view<address_space_enum::lds>(v_buf, tail_desc),
-                        tail_desc.get_lengths(),
-                        {0, 0});
-                    auto v_tail_dram_window =
-                        make_tile_window(page_nav.make_v_tail_view(page_off_, v_tail_len),
-                                         tail_desc.get_lengths(),
-                                         {0, 0},
-                                         Policy::template MakeVTailDramTileDistribution<Problem>());
-                    load_tile_tdm(tdm_config_v, v_tail_lds_window, v_tail_dram_window);
+                    if(tile_valid < kN0)
+                    {
+                        const index_t v_tail_len =
+                            min(max(tile_valid - Nav::kX * get_warp_id(), 0), Nav::kX);
+                        constexpr auto tail_desc =
+                            Policy::template MakeVTailLdsBlockDescriptor<Problem>();
+                        auto v_tail_lds_window = make_tile_window(
+                            make_tensor_view<address_space_enum::lds>(v_buf, tail_desc),
+                            tail_desc.get_lengths(),
+                            {0, 0});
+                        auto v_tail_dram_window = make_tile_window(
+                            page_nav.make_v_tail_view(page_off_, v_tail_len),
+                            tail_desc.get_lengths(),
+                            {0, 0},
+                            Policy::template MakeVTailDramTileDistribution<Problem>());
+                        load_tile_tdm(tdm_config_v, v_tail_lds_window, v_tail_dram_window);
+                        return;
+                    }
                 }
                 else
-                {
-                    v_dram_window.set_bottom_tensor_view_data_ptr(page_nav.v_page_at(page_off_));
-                    v_lds_write_window.set_bottom_tensor_view_data_ptr(v_buf);
-                    load_tile_tdm(tdm_config_v, v_lds_write_window, v_dram_window);
-                }
+                    ignore = tile_valid;
+                v_dram_window.set_bottom_tensor_view_data_ptr(page_nav.v_page_at(page_off_));
+                v_lds_write_window.set_bottom_tensor_view_data_ptr(v_buf);
+                load_tile_tdm(tdm_config_v, v_lds_write_window, v_dram_window);
             };
             // The first two tiles, K then V of each as in every trip: the waits count on that
             // order. They are in flight while Q is quantized.
@@ -1182,7 +1279,9 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
                 // STAGE 3, softmax on the warp's own keys. The row max of the tile first.
                 const auto s = cast_tile<SMPLComputeDataType>(s_acc);
                 {
-                    const auto m_warp                  = ReduceRow<SaccRowTileType>(s, f_max);
+                    auto m_warp = block_tile_reduce<SMPLComputeDataType>(
+                        s, sequence<1>{}, f_max, -numeric<SMPLComputeDataType>::infinity());
+                    ReduceRowSync(m_warp, f_max);
                     row_partial.get_thread_buffer()(0) = m_warp.get_thread_buffer()[0] * s_scale;
                 }
                 store_tile(max_lds_write_window, row_partial);
@@ -1227,9 +1326,11 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
                         __builtin_fmaf(s.get_thread_buffer()[i], s_scale, p_bias), kLog2PScale));
                 });
 
-                // the row sum of the warp's keys, and P as fp8 (rounded once)
+                // the row sum of the warp's keys, and P in PDataType (rounded once)
                 {
-                    const auto l_warp = ReduceRow<SaccRowTileType>(p_compute, f_sum);
+                    auto l_warp = block_tile_reduce<SMPLComputeDataType>(
+                        p_compute, sequence<1>{}, f_sum, SMPLComputeDataType{0});
+                    ReduceRowSync(l_warp, f_sum);
                     row_partial.get_thread_buffer()(0) = l_warp.get_thread_buffer()[0];
                 }
                 store_tile(sum_lds_write_window, row_partial);
@@ -1241,6 +1342,13 @@ struct BlockFmhaPipelineQRKSVSTdmDecodePagedKV
                     s_wait_tensorcnt<2>();
                 else
                     s_wait_tensorcnt<0>();
+                if constexpr(!kVTailView)
+                {
+                    const index_t tile_valid =
+                        min(max(physical_seqlen_k_end - kv_tile_start, 0), kN0);
+                    if(tile_valid < kN0)
+                        ClearVTail(v_read_ptr, tile_valid);
+                }
                 block_sync_lds();
 
                 {

@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CK Tile gfx1250 split-KV decode as an sglang JIT op, for TARGET_VERIFY: d64, fp8 e4m3 K / V in the
-vectorized_5d pool (page 64), bf16 Q quantized per row by the kernel (dynq), bf16 O; Q / O (bs * sq, hq, 64).
-See README.md.
+"""CK Tile gfx1250 split-KV decode as an sglang JIT op, for TARGET_VERIFY: d64 K / V in the vectorized_5d pool
+(page 64), fp8 e4m3 with per-tensor descales (bf16 Q quantized per row by the kernel, dynq) or bf16 (no scales);
+bf16 Q / O (bs * sq, hq, 64). See README.md.
 
-Paths, overridable through the environment (defaults: ck/ and ck_gen_20261211/ next to this file):
+Paths, overridable through the environment (defaults: ck/ and ck_gen_20261217/ next to this file):
   CK_VERIFY5D_CK_ROOT           projects/composablekernel of the CK tree
   CK_VERIFY5D_CK_BUILD_INCLUDE  include/ of the CK build (its generated ck/ headers)
-  CK_VERIFY5D_GEN_DIR           the sources gen_ck_verify5d_20261211.sh writes
+  CK_VERIFY5D_GEN_DIR           the sources gen_ck_verify5d_20261217.sh writes
 """
 
 from __future__ import annotations
@@ -79,21 +79,24 @@ _CK_CFLAGS = [
     "-amdgpu-kernarg-preload-count=15",
 ]
 
-# gen_ck_verify5d_20261211.sh's output; one translation unit each
+# gen_ck_verify5d_20261217.sh's output; one translation unit each
 _DECODE = (
-    "fmha_fwd_splitkv_d64_fp8bf16_batch_b16x64x64x64x64x64_r1x4x1_r1x4x1_w16x16x64_w16x16x64_"
-    "qr_tdm_decode_pagedkv_vr_pssk_nlogits_nbias_{}_lse_nsquant_pagedkv_nsink_dynq_vectorized_gfx125.cpp"
+    "fmha_fwd_splitkv_d64_{0}_batch_b16x64x64x64x64x64_r1x4x1_r1x4x1_w16x16x{1}_w16x16x{1}_"
+    "qr_tdm_decode_pagedkv_vr_pssk_nlogits_nbias_{2}_lse_nsquant_pagedkv_nsink_{3}vectorized_gfx125.cpp"
 )
-_COMBINE = "fmha_fwd_splitkv_combine_d64_fp8bf16_batch_b32_unused_ps_{}_nsquant_gfx125.cpp"
-_GEN_SOURCES = (
-    "fmha_fwd_splitkv_api.cpp",
-    _DECODE.format("mask"),
-    _DECODE.format("nmask"),
-    _COMBINE.format("lse"),
-    _COMBINE.format("nlse"),
+_COMBINE = "fmha_fwd_splitkv_combine_d64_{}_batch_b32_unused_ps_{}_nsquant_gfx125.cpp"
+_GEN_SOURCES = ("fmha_fwd_splitkv_api.cpp",) + tuple(
+    src
+    for dtype, warp_k, qscale in (("fp8bf16", 64, "dynq_"), ("bf16", 32, ""))
+    for src in (
+        _DECODE.format(dtype, warp_k, "mask", qscale),
+        _DECODE.format(dtype, warp_k, "nmask", qscale),
+        _COMBINE.format(dtype, "lse"),
+        _COMBINE.format(dtype, "nlse"),
+    )
 )
 
-_kernel = None
+_module = None
 
 
 def _ck_paths():
@@ -101,7 +104,7 @@ def _ck_paths():
     build_include = pathlib.Path(
         os.environ.get("CK_VERIFY5D_CK_BUILD_INCLUDE", ck_root / "include")
     )
-    gen_dir = pathlib.Path(os.environ.get("CK_VERIFY5D_GEN_DIR", _HERE / "ck_gen_20261211"))
+    gen_dir = pathlib.Path(os.environ.get("CK_VERIFY5D_GEN_DIR", _HERE / "ck_gen_20261217"))
     includes = [
         ck_root / "library" / "include",
         ck_root / "include",
@@ -114,24 +117,25 @@ def _ck_paths():
 
 @cache_once
 def load_ext():
-    global _kernel
+    global _module
     includes, gen_dir = _ck_paths()
     missing = [s for s in _GEN_SOURCES if not (gen_dir / s).is_file()]
     if missing:
-        raise FileNotFoundError(f"{gen_dir} lacks {missing}; run gen_ck_verify5d_20261211.sh")
+        raise FileNotFoundError(f"{gen_dir} lacks {missing}; run gen_ck_verify5d_20261217.sh")
     module = load_jit(
         "ck_verify5d",
-        "d64_fp8bf16_dynq_vec5d_page64_gfx1250",
+        "d64_fp8bf16_bf16_vec5d_page64_gfx1250",
         cuda_files=[str(_HERE / "ck_verify5d_gfx1250.cu")],
         cuda_wrappers=[
             ("ck_verify5d", "ck_verify5d"),
+            ("ck_verify5d_bf16", "ck_verify5d_bf16"),
             ("ck_verify5d_max_cluster_size", "ck_verify5d_max_cluster_size"),
         ],
         extra_include_paths=includes,
         extra_cuda_cflags=_CK_CFLAGS,
         cuda_units=[[f'CK_VERIFY5D_SOURCE="{gen_dir / s}"'] for s in _GEN_SOURCES],
     )
-    _kernel = module.ck_verify5d
+    _module = module
     return module
 
 
@@ -141,8 +145,8 @@ def ck_verify5d(
     v_cache: torch.Tensor,
     block_table: torch.Tensor,
     seqlens_k: torch.Tensor,
-    k_descale: torch.Tensor,
-    v_descale: torch.Tensor,
+    k_descale: torch.Tensor | None,
+    v_descale: torch.Tensor | None,
     out: torch.Tensor,
     lse_acc: torch.Tensor,
     o_acc: torch.Tensor,
@@ -153,21 +157,27 @@ def ck_verify5d(
     max_seqlen_k: int,
     num_splits: int,
 ) -> None:
-    """Writes out. causal: bottom-right causal, with a window of window_left keys before the diagonal
-    (sliding_window_size - 1; -1 = none); causal=False takes no mask and window_left -1. max_seqlen_k bounds
-    seqlens_k on the host (the kernel reads seqlens_k). lse_acc / o_acc / split_counters: workspace()."""
-    kernel = _kernel
-    if kernel is None:
+    """Writes out. K / V fp8 e4m3 take their per-tensor descales k_descale / v_descale (float32, 1 element);
+    bf16 K / V take None for both. causal: bottom-right causal, with a window of window_left keys before the
+    diagonal (sliding_window_size - 1; -1 = none); causal=False takes no mask and window_left -1. max_seqlen_k
+    bounds seqlens_k on the host (the kernel reads seqlens_k). lse_acc / o_acc / split_counters: workspace()."""
+    module = _module
+    if module is None:
         load_ext()
-        kernel = _kernel
+        module = _module
+    if k_cache.dtype == torch.bfloat16:
+        if k_descale is not None or v_descale is not None:
+            raise ValueError("bf16 K / V take no descales")
+        kernel, descales = module.ck_verify5d_bf16, ()
+    else:
+        kernel, descales = module.ck_verify5d, (k_descale, v_descale)
     kernel(
         q,
         k_cache,
         v_cache,
         block_table,
         seqlens_k,
-        k_descale,
-        v_descale,
+        *descales,
         out,
         lse_acc,
         o_acc,
@@ -274,9 +284,10 @@ def num_splits_for(
     is_gfx125: bool | None = None,
     max_cluster: int | None = None,
 ) -> int:
-    """fmha_fwd_runner.hpp's num_splits (-num_splits=0) for this op: fp8bf16, batch mode, vectorized K / V,
-    dynq, no bias / sink / dropout, d = d_v = hdim, mask "b:window_left,0" when causal else none. Device
-    numbers left None come from device_limits() of the current device."""
+    """fmha_fwd_runner.hpp's num_splits (-num_splits=0) for this op: batch mode, vectorized K / V, fp8bf16 dynq
+    or bf16 d64 (the same rule: bf16 takes fp8's), no bias / sink / dropout, d = d_v = hdim, mask
+    "b:window_left,0" when causal else none. Device numbers left None come from device_limits() of the current
+    device."""
     if None in (num_cus, warp_size, is_gfx125, max_cluster):
         d_cus, d_warp, d_gfx125, d_cluster = device_limits()
         num_cus = d_cus if num_cus is None else num_cus
