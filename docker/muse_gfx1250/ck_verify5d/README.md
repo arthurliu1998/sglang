@@ -76,8 +76,8 @@ The examples assume the launch layout of `launch.sh` (`W=/work`, this branch che
    128K) on an idle GPU, about 2 minutes per KV dtype once the kernels are compiled. Per point it times the op,
    aiter `unified_attention` as the target verify calls it on the same 5D pool (with `shuffled_kv_cache=True`,
    without which it computes a wrong result there) and, with `--kv fp8`, sglang's default muse verify kernels
-   (`_muse_verify_attention` on an NHD page-16 copy of the same K / V). `--bound 131072` adds the op with
-   sglang's length bound as `max_seqlen_k`. Each arm is checked against an fp32 reference before it is timed
+   (`_muse_verify_attention` on an NHD page-16 copy of the same K / V). `--bound 131072` adds the op and
+   unified_attention with sglang's length bound as `max_seqlen_k` (what the deploy passes: page-table width x 64). Each arm is checked against an fp32 reference before it is timed
    (one HIP graph replay of 3000 calls, 6 rounds, median); exit code 0 means every check passed. We ran it with
    aiter `2749509b` on `PYTHONPATH` (the unified_attention of PR #50844's aiter pin `e279372e`):
 
@@ -98,24 +98,29 @@ The examples assume the launch layout of `launch.sh` (`W=/work`, this branch che
 
 ## Speed test results (2026-12-18, one MI450 GPU with 96 CUs, sgl-dev mi45x 20261207 container: torch 2.12, triton 3.9, flydsl 0.5.0; aiter 2749509b)
 
-Step 4, Sq 8, µs per call (op with the actual length / with sglang's 131072 bound / unified_attention / muse verify
-kernels); every check passed. muse runs only on FP8 (on BF16 the deploy uses unified_attention):
+Step 4, Sq 8, µs per call, all with sglang's `max_seqlen_k` bound of 131072 as the deploy passes it (op /
+unified_attention / muse verify kernels); every check passed. muse runs only on FP8 (on BF16 the deploy uses
+unified_attention):
 
-| layer | bs | ctx | FP8 op | FP8 op bound | FP8 UA | FP8 muse | BF16 op | BF16 op bound | BF16 UA |
-|---|---|---|---|---|---|---|---|---|---|
-| SWA | 1 | 8K | 3.95 | 3.96 | 24.79 | 5.23 | 4.23 | 4.22 | 13.51 |
-| SWA | 4 | 8K | 4.82 | 4.85 | 25.57 | 6.38 | 5.68 | 5.70 | 13.84 |
-| SWA | 16 | 8K | 8.22 | 8.22 | 26.91 | 8.57 | 9.97 | 9.98 | 14.45 |
-| SWA | 64 | 8K | 18.59 | 18.60 | 56.22 | 18.13 | 29.90 | 29.93 | 21.94 |
-| SWA | 8 | 128K | 5.94 | 5.97 | 25.99 | 8.05 | 9.56 | 9.54 | 14.06 |
-| full | 1 | 8K | 4.69 | 5.65 | 9.76 | 5.75 | 5.36 | 8.93 | 9.07 |
-| full | 4 | 8K | 6.93 | 9.58 | 10.88 | 7.27 | 11.95 | 15.30 | 11.19 |
-| full | 16 | 8K | 18.77 | 18.77 | 28.23 | 15.34 | 29.57 | 29.69 | 34.87 |
-| full | 64 | 8K | 57.53 | 57.52 | 126.13 | 52.56 | 92.22 | 92.21 | 149.57 |
-| full | 8 | 128K | 109.66 | 109.64 | 151.33 | 96.08 | 182.01 | 181.99 | 199.41 |
+| layer | bs | ctx | FP8 op | FP8 UA | FP8 muse | BF16 op | BF16 UA |
+|---|---|---|---|---|---|---|---|
+| SWA | 1 | 8K | 3.94 | 24.75 | 5.23 | 4.13 | 13.49 |
+| SWA | 4 | 8K | 4.89 | 25.49 | 6.35 | 5.70 | 13.80 |
+| SWA | 16 | 8K | 8.19 | 26.84 | 8.62 | 9.95 | 14.41 |
+| SWA | 64 | 8K | 18.54 | 56.25 | 18.18 | 29.88 | 22.13 |
+| SWA | 8 | 128K | 5.95 | 25.99 | 8.07 | 9.53 | 14.04 |
+| full | 1 | 8K | 5.62 | 9.72 | 5.81 | 8.90 | 9.06 |
+| full | 4 | 8K | 9.59 | 10.88 | 7.27 | 15.31 | 11.22 |
+| full | 16 | 8K | 18.85 | 27.82 | 15.28 | 29.68 | 34.71 |
+| full | 64 | 8K | 57.57 | 126.15 | 52.41 | 92.17 | 149.14 |
+| full | 8 | 128K | 109.69 | 151.33 | 96.08 | 181.92 | 199.31 |
 
-- The muse verify kernels are faster than the op at SWA bs 64 and full bs 16 and up; the op is faster at bs 1
-  to 16 on sliding-window layers, bs 1 and 4 on full ones. Note that the muse column also merges its splits, which the deploy does in the
+- The bound does not change unified_attention (within 0.4%) or the muse kernels (their split counts follow the
+  batch size only). It does change the op's split count on full layers: the rule sees 131072 keys, so at 8K bs 1
+  and 4 it takes 32 and 16 splits instead of 16 and 8 (with the actual length: FP8 4.71 / 6.95 µs, BF16 5.35 /
+  11.93 µs).
+- The muse verify kernels are faster than the op at SWA bs 64 and full bs 4 and up; the op is faster at bs 1
+  to 16 and 128K on sliding-window layers and bs 1 on full ones. Note that the muse column also merges its splits, which the deploy does in the
   output norm-gate kernel instead.
 - The split rule was tuned on a 256-CU MI450. On fewer CUs, `num_splits_for` now scales its workgroup counts by
   CUs / 256 for ranges of 72 key tiles or fewer (sliding-window layers, full layers up to 4.5K), the numbers

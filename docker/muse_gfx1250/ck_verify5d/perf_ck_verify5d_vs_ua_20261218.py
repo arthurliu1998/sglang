@@ -9,7 +9,8 @@ sliding layers with a 2047-token window (window_size (2046, 0), the window the m
   with --bound N a second column with max_seqlen_k = N (sglang passes page-table width x 64, e.g. 131072);
 - UA: unified_attention as aiter_backend's target verify calls it (bf16 Q, q_descale None, per-tensor k / v
   descales, max_seqlen_k = the actual length, equal_seqlen_q), plus shuffled_kv_cache=True: without it UA reads
-  the 5D pool as 4D pages and computes a wrong result. --ua_q fp8 instead quantizes Q per tensor (q_descale);
+  the 5D pool as 4D pages and computes a wrong result. With --bound, "UA bound" takes max_seqlen_k = N as the
+  deploy does (its heuristics read it). --ua_q fp8 instead quantizes Q per tensor (q_descale);
 - muse (--kv fp8 only): aiter_backend._muse_verify_attention, the deploy's target verify on the default NHD page-16
   fp8 pool with every verify kernel env at its default (gfx1250: FlyDSL muse_verify_fly / Triton gqa_verify_*), on
   the same fp8 K / V gathered from the 5D pool. Its split partials are merged inside the call here; the deploy
@@ -223,13 +224,16 @@ def main():
                 q, k_cache, v_cache, table, seqlens, k_scale, v_scale, o, *ws, scale=1.0 / math.sqrt(D),
                 window_left=left, causal=True, max_seqlen_k=max_k, num_splits=ns))
             arms[name] = (fn, o, qf_ck, "ns %d" % ns)
-        o_ua = torch.empty_like(q)
-        fn_ua = lambda: UA.unified_attention(
-            q=q_ua, k=k_cache, v=v_cache, out=o_ua, cu_seqlens_q=cu_q, seqused_k=seqlens, max_seqlen_q=a.sq,
-            max_seqlen_k=ctx, softmax_scale=1.0 / math.sqrt(D), causal=True,
-            window_size=(left, 0) if left >= 0 else (-1, -1), block_table=table, softcap=0, q_descale=q_descale,
-            k_descale=k_scale, v_descale=v_scale, sinks=None, equal_seqlen_q=True, shuffled_kv_cache=True)
-        arms["UA"] = (fn_ua, o_ua, qf_ua, None)
+        for name, max_k in (("UA", ctx), ("UA bound", a.bound)):
+            if not max_k:
+                continue
+            o_ua = torch.empty_like(q)
+            fn_ua = (lambda o_ua=o_ua, max_k=max_k: UA.unified_attention(
+                q=q_ua, k=k_cache, v=v_cache, out=o_ua, cu_seqlens_q=cu_q, seqused_k=seqlens, max_seqlen_q=a.sq,
+                max_seqlen_k=max_k, softmax_scale=1.0 / math.sqrt(D), causal=True,
+                window_size=(left, 0) if left >= 0 else (-1, -1), block_table=table, softcap=0, q_descale=q_descale,
+                k_descale=k_scale, v_descale=v_scale, sinks=None, equal_seqlen_q=True, shuffled_kv_cache=True))
+            arms[name] = (fn_ua, o_ua, qf_ua, None)
         if kv_dtype == FP8:
             k_nhd, v_nhd, table16 = nhd_pool(k_cache, v_cache, slots, lens, gen, dev)
             o_mu = torch.empty_like(q)
@@ -265,7 +269,7 @@ def main():
         rows.append((m, bs, ctx, res))
         del k_cache, v_cache, table, q, q_ua, arms, o_ua
         torch.cuda.empty_cache()
-    names = [n for n in ("CK", "CK bound", "UA", "muse") if any(n in r[3] for r in rows)]
+    names = [n for n in ("CK", "CK bound", "UA", "UA bound", "muse") if any(n in r[3] for r in rows)]
     cell = lambda res, n, f: f(res[n]) if n in res else "-"
     print("\n| layer | bs | ctx | " + " | ".join("%s us" % n for n in names) + " | " +
           " | ".join("%s / UA" % n for n in names if n != "UA") + " | CK splits | checks |")
