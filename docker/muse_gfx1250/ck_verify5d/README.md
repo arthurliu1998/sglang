@@ -73,16 +73,18 @@ The examples assume the launch layout of `launch.sh` (`W=/work`, this branch che
    ```
 
 4. (Optional) Run the single-GPU speed test (muse TP8 shape, Sq 8; SWA and full; bs 1, 4, 16, 64 at 8K and bs 8 at
-   128K) on an idle GPU, about 2 minutes per KV dtype once the kernels are compiled. Per point it times the op,
+   128K; FP8 and BF16 KV) on an idle GPU, about 5 minutes once the kernels are compiled. Per point it times the op,
    aiter `unified_attention` as the target verify calls it on the same 5D pool (with `shuffled_kv_cache=True`,
-   without which it computes a wrong result there) and, with `--kv fp8`, sglang's default muse verify kernels
-   (`_muse_verify_attention` on an NHD page-16 copy of the same K / V). `--bound 131072` adds the op and
-   unified_attention with sglang's length bound as `max_seqlen_k` (what the deploy passes: page-table width x 64). Each arm is checked against an fp32 reference before it is timed
-   (one HIP graph replay of 3000 calls, 6 rounds, median); exit code 0 means every check passed. We ran it with
-   aiter `2749509b` on `PYTHONPATH` (the unified_attention of PR #50844's aiter pin `e279372e`):
+   without which it computes a wrong result there) and, on FP8, sglang's default muse verify kernels
+   (`_muse_verify_attention` on an NHD page-16 copy of the same K / V); the op and unified_attention run both with
+   the actual length and with sglang's bound as `max_seqlen_k` (`--bound`, default 131072: page-table width x 64,
+   what the deploy passes). Each arm is checked against an fp32 reference before it is timed (one HIP graph replay
+   of 3000 calls, 6 rounds, median); exit code 0 means every check passed. It ends with the summary table below
+   (the bound arms and the fastest of them per point). We ran it with aiter `2749509b` on `PYTHONPATH` (the
+   unified_attention of PR #50844's aiter pin `e279372e`):
 
    ```bash
-   HIP_VISIBLE_DEVICES=0 python3 $PKG/perf_ck_verify5d_vs_ua_20261218.py --kv fp8 --sq 8 --bound 131072   # or --kv bf16
+   HIP_VISIBLE_DEVICES=0 python3 $PKG/perf_ck_verify5d_vs_ua_20261218.py   # = --kv fp8,bf16 --sq 8 --bound 131072
    ```
 
 5. Launch. With `launch.sh`, the positional `ENV=V` arguments are exported after the script sets its own
@@ -98,22 +100,22 @@ The examples assume the launch layout of `launch.sh` (`W=/work`, this branch che
 
 ## Speed test results (2026-12-18, one MI450 GPU with 96 CUs, sgl-dev mi45x 20261207 container: torch 2.12, triton 3.9, flydsl 0.5.0; aiter 2749509b)
 
-Step 4, Sq 8, µs per call, all with sglang's `max_seqlen_k` bound of 131072 as the deploy passes it (op /
-unified_attention / muse verify kernels); every check passed. muse runs only on FP8 (on BF16 the deploy uses
-unified_attention):
+The summary table step 4 prints with its defaults, µs per call (CK = the op, UA = unified_attention, muse = the
+muse verify kernels), all with sglang's `max_seqlen_k` bound of 131072 as the deploy passes it; every check passed.
+muse runs only on FP8 (on BF16 the deploy uses unified_attention):
 
-| layer | bs | ctx | FP8 op | FP8 UA | FP8 muse | BF16 op | BF16 UA |
-|---|---|---|---|---|---|---|---|
-| SWA | 1 | 8K | 3.94 | 24.75 | 5.23 | 4.13 | 13.49 |
-| SWA | 4 | 8K | 4.89 | 25.49 | 6.35 | 5.70 | 13.80 |
-| SWA | 16 | 8K | 8.19 | 26.84 | 8.62 | 9.95 | 14.41 |
-| SWA | 64 | 8K | 18.54 | 56.25 | 18.18 | 29.88 | 22.13 |
-| SWA | 8 | 128K | 5.95 | 25.99 | 8.07 | 9.53 | 14.04 |
-| full | 1 | 8K | 5.62 | 9.72 | 5.81 | 8.90 | 9.06 |
-| full | 4 | 8K | 9.59 | 10.88 | 7.27 | 15.31 | 11.22 |
-| full | 16 | 8K | 18.85 | 27.82 | 15.28 | 29.68 | 34.71 |
-| full | 64 | 8K | 57.57 | 126.15 | 52.41 | 92.17 | 149.14 |
-| full | 8 | 128K | 109.69 | 151.33 | 96.08 | 181.92 | 199.31 |
+| layer | bs | ctx | fp8 CK | fp8 muse | fp8 UA | fp8 fastest | bf16 CK | bf16 UA | bf16 fastest | CK splits | CK / UA fp8 / bf16 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| swa | 1 | 8192 | 3.95 | 5.19 | 24.76 | CK | 4.15 | 13.52 | CK | 8 / 8 | 0.16 / 0.31 |
+| swa | 4 | 8192 | 4.87 | 6.35 | 25.58 | CK | 5.69 | 13.83 | CK | 4 / 4 | 0.19 / 0.41 |
+| swa | 16 | 8192 | 8.20 | 8.60 | 26.87 | CK | 9.96 | 14.43 | CK | 1 / 1 | 0.31 / 0.69 |
+| swa | 64 | 8192 | 18.52 | 18.17 | 56.08 | muse | 30.01 | 22.09 | UA | 1 / 1 | 0.33 / 1.36 |
+| swa | 8 | 131072 | 5.95 | 8.05 | 25.98 | CK | 9.49 | 14.06 | CK | 4 / 4 | 0.23 / 0.67 |
+| full | 1 | 8192 | 5.65 | 5.75 | 9.71 | CK | 9.00 | 9.11 | CK | 32 / 32 | 0.58 / 0.99 |
+| full | 4 | 8192 | 9.85 | 7.22 | 10.88 | muse | 15.41 | 11.25 | UA | 16 / 16 | 0.90 / 1.37 |
+| full | 16 | 8192 | 18.74 | 15.25 | 27.77 | muse | 29.62 | 34.64 | CK | 4 / 4 | 0.67 / 0.86 |
+| full | 64 | 8192 | 57.30 | 52.52 | 126.27 | muse | 91.68 | 149.46 | CK | 1 / 1 | 0.45 / 0.61 |
+| full | 8 | 131072 | 109.32 | 96.05 | 151.21 | muse | 182.80 | 199.88 | CK | 8 / 8 | 0.72 / 0.91 |
 
 - The bound does not change unified_attention (within 0.4%) or the muse kernels (their split counts follow the
   batch size only). It does change the op's split count on full layers: the rule sees 131072 keys, so at 8K bs 1
