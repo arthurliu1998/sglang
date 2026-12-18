@@ -286,8 +286,9 @@ def num_splits_for(
 ) -> int:
     """fmha_fwd_runner.hpp's num_splits (-num_splits=0) for this op: batch mode, vectorized K / V, fp8bf16 dynq
     or bf16 d64 (the same rule: bf16 takes fp8's), no bias / sink / dropout, d = d_v = hdim, mask
-    "b:window_left,0" when causal else none. Device numbers left None come from device_limits() of the current
-    device."""
+    "b:window_left,0" when causal else none. Unlike the runner, 2 to 16 query tokens on fewer than 256 CUs scale
+    the workgroup counts of ranges of 72 key tiles or fewer by num_cus / 256. Device numbers left None come from
+    device_limits() of the current device."""
     if None in (num_cus, warp_size, is_gfx125, max_cluster):
         d_cus, d_warp, d_gfx125, d_cluster = device_limits()
         num_cus = d_cus if num_cus is None else num_cus
@@ -324,6 +325,10 @@ def num_splits_for(
         grouped_tiles, max_clusters, per_tile_tiles = 512, 8, 4
         num_kv_tiles = _cdiv(seqlen_k_in_mask, 64)
         num_heads = batch * nhead_merged * _cdiv(seqlen_q_merged, 16)
+        if merged_queries and num_kv_tiles <= wide_tiles_end and num_cus < 256:
+            # the workgroup counts are for 256 CUs; on fewer, a short range takes proportionally fewer
+            max_workgroup = max_workgroup * num_cus // 256
+            long_workgroup = long_workgroup * num_cus // 256
 
         def power_of_two(limit):
             n = 1

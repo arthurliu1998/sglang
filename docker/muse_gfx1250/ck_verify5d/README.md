@@ -103,22 +103,25 @@ kernels); every check passed. muse runs only on FP8 (on BF16 the deploy uses uni
 
 | layer | bs | ctx | FP8 op | FP8 op bound | FP8 UA | FP8 muse | BF16 op | BF16 op bound | BF16 UA |
 |---|---|---|---|---|---|---|---|---|---|
-| SWA | 1 | 8K | 4.03 | 4.03 | 24.73 | 5.20 | 4.24 | 4.24 | 13.50 |
-| SWA | 4 | 8K | 5.13 | 5.11 | 25.52 | 6.49 | 8.16 | 8.12 | 13.82 |
-| SWA | 16 | 8K | 10.08 | 10.09 | 26.90 | 8.65 | 15.22 | 15.23 | 14.46 |
-| SWA | 64 | 8K | 18.64 | 18.66 | 56.41 | 18.17 | 30.01 | 30.07 | 22.02 |
-| SWA | 8 | 128K | 5.98 | 6.00 | 26.00 | 8.09 | 9.54 | 9.56 | 14.05 |
-| full | 1 | 8K | 4.76 | 5.65 | 9.72 | 5.78 | 5.36 | 8.95 | 9.16 |
-| full | 4 | 8K | 6.83 | 9.75 | 10.94 | 7.19 | 11.93 | 15.36 | 11.16 |
-| full | 16 | 8K | 18.79 | 18.83 | 28.02 | 15.13 | 29.54 | 29.56 | 34.78 |
-| full | 64 | 8K | 57.54 | 57.56 | 125.99 | 52.44 | 92.15 | 92.24 | 149.33 |
-| full | 8 | 128K | 109.93 | 109.76 | 151.33 | 95.82 | 182.18 | 181.92 | 199.20 |
+| SWA | 1 | 8K | 3.95 | 3.96 | 24.79 | 5.23 | 4.23 | 4.22 | 13.51 |
+| SWA | 4 | 8K | 4.82 | 4.85 | 25.57 | 6.38 | 5.68 | 5.70 | 13.84 |
+| SWA | 16 | 8K | 8.22 | 8.22 | 26.91 | 8.57 | 9.97 | 9.98 | 14.45 |
+| SWA | 64 | 8K | 18.59 | 18.60 | 56.22 | 18.13 | 29.90 | 29.93 | 21.94 |
+| SWA | 8 | 128K | 5.94 | 5.97 | 25.99 | 8.05 | 9.56 | 9.54 | 14.06 |
+| full | 1 | 8K | 4.69 | 5.65 | 9.76 | 5.75 | 5.36 | 8.93 | 9.07 |
+| full | 4 | 8K | 6.93 | 9.58 | 10.88 | 7.27 | 11.95 | 15.30 | 11.19 |
+| full | 16 | 8K | 18.77 | 18.77 | 28.23 | 15.34 | 29.57 | 29.69 | 34.87 |
+| full | 64 | 8K | 57.53 | 57.52 | 126.13 | 52.56 | 92.22 | 92.21 | 149.57 |
+| full | 8 | 128K | 109.66 | 109.64 | 151.33 | 96.08 | 182.01 | 181.99 | 199.41 |
 
-- The muse verify kernels are faster than the op at SWA bs 16 / 64 and full bs 16 and up; the op is faster at
-  bs 1 to 4 and SWA at 128K. Note that the muse column also merges its splits, which the deploy does in the
+- The muse verify kernels are faster than the op at SWA bs 64 and full bs 16 and up; the op is faster at bs 1
+  to 16 on sliding-window layers, bs 1 and 4 on full ones. Note that the muse column also merges its splits, which the deploy does in the
   output norm-gate kernel instead.
-- The split rule was tuned on a 256-CU MI450. On this 96-CU GPU, SWA bs 16 is faster with 1 split than the
-  rule's 4 (FP8 10.1 -> 8.2 µs, BF16 15.3 -> 10.0 µs; more splits are slower still).
+- The split rule was tuned on a 256-CU MI450. On fewer CUs, `num_splits_for` now scales its workgroup counts by
+  CUs / 256 for ranges of 72 key tiles or fewer (sliding-window layers, full layers up to 4.5K), the numbers
+  above: on 96 CUs SWA bs 1 / 4 / 16 take 8 / 4 / 1 splits instead of 16 / 8 / 4 (bs 16: FP8 10.1 -> 8.2 µs,
+  BF16 15.2 -> 10.0 µs). Over split scans of 36 Sq 8 points (SWA and full, 2K to 128K, bs 1 to 64) the rule is
+  within 1.023x of the fastest split count on average, against 1.111x before; at 256 CUs and up it is unchanged.
 - With Sq 8, the 64 query rows of a KV head take 4 workgroups of 16 rows, and each reads the whole window: the
   L2 read sectors are 4.0x those of Sq 2 on the same grid. This is why SWA bs 64 on BF16 stays slower than
   unified_attention even with 1 split.
@@ -154,5 +157,6 @@ Earlier, with the fp8 op on the previous CK tree (2026-12-11):
   deployment does not by itself point at this op.
 - The sglang-rocm mi45x container's hipcc may be a different version from the one we tested; the kernel is
   compiled by whichever hipcc the container has.
-- The bf16 op's speed on a 256-CU MI450 (it is measured above on 96 CUs only). The bf16 split rule is fp8's, not
-  yet tuned for bf16 or for GPUs with fewer CUs.
+- The bf16 op's speed on a 256-CU MI450 (it is measured above on 96 CUs only). The bf16 split rule is fp8's; on
+  96 CUs bf16 full layers at 8K prefer fewer splits than fp8 (bs 4: 4 instead of 8, 9.6 against 12.0 µs), not
+  yet in the rule.
