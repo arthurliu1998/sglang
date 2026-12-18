@@ -37,6 +37,7 @@ use a plain bottom-right causal mask.
 | `ck_gen_20261217/` | CK-generated kernel sources (fp8 and bf16: 2 decode and 2 combine instances each, and their dispatch API) |
 | `ck/` | CK headers needed by the build |
 | `g4_ck_verify5d_20261217.py` | Single-GPU correctness test against an fp32 reference (optional) |
+| `perf_ck_verify5d_vs_ua_20261218.py` | Single-GPU speed test of the op against unified_attention and the muse verify kernels (optional) |
 | `gen_ck_verify5d_20261217.sh`, `ck_e21_on_66f4c5e9ca2.patch` | How `ck_gen_20261217/` and `ck/` were produced (needs a full CK tree; not needed to deploy) |
 | `MD5SUMS` | Checksums |
 
@@ -44,7 +45,7 @@ use a plain bottom-right causal mask.
 
 The examples assume the launch layout of `launch.sh` (`W=/work`, this branch checked out at `$W/sglang`).
 
-1. Set the environment, for steps 2 and 3:
+1. Set the environment, for steps 2 to 4:
 
    ```bash
    PKG=$W/sglang/docker/muse_gfx1250/ck_verify5d
@@ -71,7 +72,20 @@ The examples assume the launch layout of `launch.sh` (`W=/work`, this branch che
    HIP_VISIBLE_DEVICES=0 python3 $PKG/g4_ck_verify5d_20261217.py --kv bf16 --set full   # or --kv fp8
    ```
 
-4. Launch. With `launch.sh`, the positional `ENV=V` arguments are exported after the script sets its own
+4. (Optional) Run the single-GPU speed test (muse TP8 shape, Sq 8; SWA and full; bs 1, 4, 16, 64 at 8K and bs 8 at
+   128K) on an idle GPU, about 2 minutes per KV dtype once the kernels are compiled. Per point it times the op,
+   aiter `unified_attention` as the target verify calls it on the same 5D pool (with `shuffled_kv_cache=True`,
+   without which it computes a wrong result there) and, with `--kv fp8`, sglang's default muse verify kernels
+   (`_muse_verify_attention` on an NHD page-16 copy of the same K / V). `--bound 131072` adds the op with
+   sglang's length bound as `max_seqlen_k`. Each arm is checked against an fp32 reference before it is timed
+   (one HIP graph replay of 3000 calls, 6 rounds, median); exit code 0 means every check passed. We ran it with
+   aiter `2749509b` on `PYTHONPATH` (the unified_attention of PR #50844's aiter pin `e279372e`):
+
+   ```bash
+   HIP_VISIBLE_DEVICES=0 python3 $PKG/perf_ck_verify5d_vs_ua_20261218.py --kv fp8 --sq 8 --bound 131072   # or --kv bf16
+   ```
+
+5. Launch. With `launch.sh`, the positional `ENV=V` arguments are exported after the script sets its own
    `PYTHONPATH`, so pass the full `PYTHONPATH` there; the later `--page-size 64` in `EXTRA_ARGS` overrides the
    script's `--page-size 16`, and for a BF16 KV cache the later `--kv-cache-dtype bf16` overrides its `fp8_e4m3`:
 
@@ -81,6 +95,33 @@ The examples assume the launch layout of `launch.sh` (`W=/work`, this branch che
      SGLANG_AITER_KV_CACHE_LAYOUT=vectorized_5d SGLANG_ROCM_CK_VERIFY_5D=1 \
      PYTHONPATH=$W/sglang/python:$W/sglang/docker/muse_gfx1250/ck_verify5d
    ```
+
+## Speed test results (2026-12-18, one MI450 GPU with 96 CUs, sgl-dev mi45x 20261207 container: torch 2.12, triton 3.9, flydsl 0.5.0; aiter 2749509b)
+
+Step 4, Sq 8, µs per call (op with the actual length / with sglang's 131072 bound / unified_attention / muse verify
+kernels); every check passed. muse runs only on FP8 (on BF16 the deploy uses unified_attention):
+
+| layer | bs | ctx | FP8 op | FP8 op bound | FP8 UA | FP8 muse | BF16 op | BF16 op bound | BF16 UA |
+|---|---|---|---|---|---|---|---|---|---|
+| SWA | 1 | 8K | 4.03 | 4.03 | 24.73 | 5.20 | 4.24 | 4.24 | 13.50 |
+| SWA | 4 | 8K | 5.13 | 5.11 | 25.52 | 6.49 | 8.16 | 8.12 | 13.82 |
+| SWA | 16 | 8K | 10.08 | 10.09 | 26.90 | 8.65 | 15.22 | 15.23 | 14.46 |
+| SWA | 64 | 8K | 18.64 | 18.66 | 56.41 | 18.17 | 30.01 | 30.07 | 22.02 |
+| SWA | 8 | 128K | 5.98 | 6.00 | 26.00 | 8.09 | 9.54 | 9.56 | 14.05 |
+| full | 1 | 8K | 4.76 | 5.65 | 9.72 | 5.78 | 5.36 | 8.95 | 9.16 |
+| full | 4 | 8K | 6.83 | 9.75 | 10.94 | 7.19 | 11.93 | 15.36 | 11.16 |
+| full | 16 | 8K | 18.79 | 18.83 | 28.02 | 15.13 | 29.54 | 29.56 | 34.78 |
+| full | 64 | 8K | 57.54 | 57.56 | 125.99 | 52.44 | 92.15 | 92.24 | 149.33 |
+| full | 8 | 128K | 109.93 | 109.76 | 151.33 | 95.82 | 182.18 | 181.92 | 199.20 |
+
+- The muse verify kernels are faster than the op at SWA bs 16 / 64 and full bs 16 and up; the op is faster at
+  bs 1 to 4 and SWA at 128K. Note that the muse column also merges its splits, which the deploy does in the
+  output norm-gate kernel instead.
+- The split rule was tuned on a 256-CU MI450. On this 96-CU GPU, SWA bs 16 is faster with 1 split than the
+  rule's 4 (FP8 10.1 -> 8.2 µs, BF16 15.3 -> 10.0 µs; more splits are slower still).
+- With Sq 8, the 64 query rows of a KV head take 4 workgroups of 16 rows, and each reads the whole window: the
+  L2 read sectors are 4.0x those of Sq 2 on the same grid. This is why SWA bs 64 on BF16 stays slower than
+  unified_attention even with 1 split.
 
 ## What we verified (2026-12-17, one MI450 GPU, HIP 7.18 / AMD clang 24, torch 2.14, tvm-ffi 0.1.11)
 
@@ -113,5 +154,5 @@ Earlier, with the fp8 op on the previous CK tree (2026-12-11):
   deployment does not by itself point at this op.
 - The sglang-rocm mi45x container's hipcc may be a different version from the one we tested; the kernel is
   compiled by whichever hipcc the container has.
-- The bf16 op's own speed, and its cost of sglang's length bound; the bf16 split rule is fp8's, not yet tuned
-  for bf16.
+- The bf16 op's speed on a 256-CU MI450 (it is measured above on 96 CUs only). The bf16 split rule is fp8's, not
+  yet tuned for bf16 or for GPUs with fewer CUs.
